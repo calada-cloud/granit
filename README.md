@@ -34,10 +34,10 @@ granit compares what was requested with what exists, then closes the gap. It has
 
 ## Quick start
 
-You need Docker, kind and kubectl.
+You need Docker, k3d and kubectl.
 
 ```sh
-kind create cluster
+k3d cluster create granit --image rancher/k3s:v1.36.8-k3s1
 ./tests/e2e.sh
 ```
 
@@ -52,7 +52,7 @@ kubectl -n boutique get secret boutique-db-app -o 'jsonpath={.data.password}' | 
 To remove everything:
 
 ```sh
-kind delete cluster
+k3d cluster delete granit
 ```
 
 ## Status conditions
@@ -98,7 +98,7 @@ The first version is ready when:
 3. A backup runs every night, and `status.lastBackupAt` shows it.
 4. A resource with `restoreFrom` creates a usable copy and leaves the original unchanged.
 5. A deleted database can be recovered during its retention period.
-6. An end-to-end test on kind checks all of the above.
+6. An end-to-end test on k3d checks all of the above.
 
 Access by FerrisKey identity comes next. It needs a PostgreSQL module that validates OAuth tokens, which will start as a separate prototype.
 

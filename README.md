@@ -15,7 +15,7 @@ granit is a Kubernetes operator written in Rust with [kube-rs](https://kube.rs).
 | Keep the data when the `Postgres` resource is deleted | Available |
 | Report the CPU, memory and storage really used | Available |
 | Nightly backups | Available |
-| Restore into a new database, without touching the original | Planned |
+| Restore into a new database, without touching the original | Available |
 | Recover a deleted database for 7 days, then erase it | Planned |
 | Access by identity, without shared passwords | Planned |
 | Major version upgrades | Not supported yet |
@@ -65,7 +65,7 @@ k3d cluster delete granit
 | `BackedUp` | `True` when the last backup that finished succeeded. Otherwise, the message says why. Present when backups are enabled. |
 | `AccessGranted` | `False` until access rules take effect. Present when `spec.access` is not empty. |
 
-granit refuses restores and major version upgrades for now, and reports it in `Accepted`.
+granit refuses major version upgrades for now, and reports it in `Accepted`.
 
 ## Backups
 
@@ -95,6 +95,25 @@ kubectl -n granit rollout restart deploy/granit
 If granit stays stopped for more than 6 hours, the credentials can expire. Backups then fail until it runs again.
 
 **Retention.** Backups older than `retentionDays` are erased after the next backup that succeeds. When backups are turned off, nothing is erased any more: the existing backups stay in the bucket until backups are turned on again, or until somebody removes them.
+
+## Restoring
+
+A `Postgres` with `spec.restoreFrom` starts as a copy of another database of the same namespace. See [`postgres-restore.yaml`](https://github.com/calada-cloud/contracts/blob/main/examples/postgres-restore.yaml) in `contracts`.
+
+- `restoreFrom.name` alone restores the last backup that succeeded.
+- `restoreFrom.at` restores the last backup that ended at that time or before. The changes made between that backup and `at` are not in the copy.
+
+The original is not touched: granit only reads its backups. The copy has its own resources, backups and password. It needs the same PostgreSQL version as the original, and at least as much storage.
+
+When nothing can be restored, no database is created and `Accepted` says why:
+
+| Reason | Meaning |
+|---|---|
+| `RestoreSourceNotFound` | No database of that name in the namespace. |
+| `NoBackupToRestore` | No backup succeeded, or none early enough. granit looks again every minute. |
+| `RestoreVersionMismatch` | The original runs another PostgreSQL version. |
+| `RestoreStorageUnavailable` | The backup storage is not configured, or cannot be opened. |
+| `RestoreWouldOverwrite` | A deleted database left its data under the name of the copy. |
 
 ## Usage
 
@@ -138,7 +157,7 @@ The first version is ready when:
 1. Applying a `Postgres` resource gives a reachable database, and `Ready` becomes `True`.
 2. Increasing storage or memory does not recreate the database.
 3. A backup runs every night, and `status.lastBackupAt` shows it. Done.
-4. A resource with `restoreFrom` creates a usable copy and leaves the original unchanged.
+4. A resource with `restoreFrom` creates a usable copy and leaves the original unchanged. Done.
 5. A deleted database can be recovered during its retention period.
 6. An end-to-end test on k3d checks all of the above.
 

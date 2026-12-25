@@ -9,7 +9,11 @@ use kube::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{backup::Report, contract::Postgres};
+use crate::{
+    backup::Report,
+    contract::Postgres,
+    restore::{self, RESTORED_FROM},
+};
 
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const MANAGER: &str = "granit";
@@ -34,8 +38,16 @@ const IMAGES: [(&str, &str); 2] = [
 pub enum Refusal {
     #[error("PostgreSQL {0} is not available in this version of granit")]
     VersionNotSupported(String),
-    #[error("restoring from {0} is not available yet, nothing was created")]
-    RestoreNotSupported(String),
+    #[error("there is no database named {0} in this project to restore from, nothing was created")]
+    RestoreSourceNotFound(String),
+    #[error("no backup of {0} has succeeded in time, nothing was created")]
+    NoBackupToRestore(String),
+    #[error("a PostgreSQL {from} backup cannot become PostgreSQL {to}, nothing was created")]
+    RestoreVersionMismatch { from: String, to: String },
+    #[error("granit cannot open the backup storage, nothing was created")]
+    RestoreStorageUnavailable,
+    #[error("another database left its data under this name, it was not overwritten")]
+    RestoreWouldOverwrite,
     #[error(
         "moving from PostgreSQL {from} to {to} is not available yet, the database is unchanged"
     )]
@@ -50,10 +62,28 @@ impl Refusal {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::VersionNotSupported(_) => "VersionNotSupported",
-            Self::RestoreNotSupported(_) => "RestoreNotSupported",
+            Self::RestoreSourceNotFound(_) => "RestoreSourceNotFound",
+            Self::NoBackupToRestore(_) => "NoBackupToRestore",
+            Self::RestoreVersionMismatch { .. } => "RestoreVersionMismatch",
+            Self::RestoreStorageUnavailable => "RestoreStorageUnavailable",
+            Self::RestoreWouldOverwrite => "RestoreWouldOverwrite",
             Self::UpgradeNotSupported { .. } => "UpgradeNotSupported",
             Self::NameTaken => "NameTaken",
             Self::RefusedByEngine(_) => "RefusedByEngine",
+        }
+    }
+
+    pub fn is_about_another_database(&self) -> bool {
+        match self {
+            Self::NameTaken
+            | Self::RestoreSourceNotFound(_)
+            | Self::NoBackupToRestore(_)
+            | Self::RestoreVersionMismatch { .. }
+            | Self::RestoreStorageUnavailable
+            | Self::RestoreWouldOverwrite => true,
+            Self::VersionNotSupported(_)
+            | Self::UpgradeNotSupported { .. }
+            | Self::RefusedByEngine(_) => false,
         }
     }
 }
@@ -75,15 +105,18 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
         .map(|(_, image)| *image)
         .ok_or_else(|| Refusal::VersionNotSupported(spec.version.clone()))?;
 
-    // Checked even when a cluster exists: it could be the data of a deleted
-    // database with the same name, not the copy that was asked for.
-    if let Some(source) = &spec.restore_from {
-        return Err(Refusal::RestoreNotSupported(source.name.clone()));
-    }
+    let mut restore = spec.restore_from.as_ref().map(restore::mark);
     if let Some(cluster) = existing {
-        if cluster.labels().get(MANAGED_BY).map(String::as_str) != Some(MANAGER) {
+        if !is_managed(cluster) {
             return Err(Refusal::NameTaken);
         }
+        // It could be the data of a deleted database with the same name, not
+        // the copy that was asked for.
+        let restored_from = cluster.annotations().get(RESTORED_FROM);
+        if restore.is_some() && restore.as_ref() != restored_from {
+            return Err(Refusal::RestoreWouldOverwrite);
+        }
+        restore = restored_from.cloned();
         let running = cluster.labels().get(VERSION).cloned().unwrap_or_default();
         if running != spec.version {
             return Err(Refusal::UpgradeNotSupported {
@@ -96,7 +129,7 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
     let reserved = json!({ "cpu": spec.resources.cpu, "memory": spec.resources.memory });
     // No owner reference on purpose: deleting a Postgres must never delete its
     // data. See "Deleting a database" in the README.
-    Ok(json!({
+    let mut desired = json!({
         "apiVersion": "postgresql.cnpg.io/v1",
         "kind": "Cluster",
         "metadata": {
@@ -113,7 +146,18 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
             "enablePDB": spec.replicas > 1,
             "enableSuperuserAccess": false,
         },
-    }))
+    });
+    if let Some(restore) = restore {
+        desired["metadata"]["annotations"] = json!({ RESTORED_FROM: restore });
+        if let Some(cluster) = existing {
+            restore::keep(&mut desired, cluster);
+        }
+    }
+    Ok(desired)
+}
+
+pub fn is_managed(cluster: &DynamicObject) -> bool {
+    cluster.labels().get(MANAGED_BY).map(String::as_str) == Some(MANAGER)
 }
 
 /// The part of a cluster's status that granit reads.

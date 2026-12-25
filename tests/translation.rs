@@ -1,5 +1,5 @@
 use granit::{
-    cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal, VERSION},
+    cluster::{self, MANAGED_BY, MANAGER, Observed, VERSION},
     contract::Postgres,
     status,
     usage::{self, Compute, Disk},
@@ -66,20 +66,6 @@ fn every_version_of_the_contract_has_a_pinned_image() {
         assert!(image.contains(&format!("postgresql:{}.", postgres.spec.version)));
         assert!(image.contains("@sha256:"));
     }
-}
-
-#[test]
-fn a_restore_is_refused_even_next_to_leftover_data() {
-    let mut postgres = example();
-    postgres.spec.restore_from = Some(granit::contract::RestoreFrom {
-        name: "other".into(),
-    });
-    let refusal = Refusal::RestoreNotSupported("other".into());
-    assert_eq!(cluster::desired(&postgres, None), Err(refusal.clone()));
-    assert_eq!(
-        cluster::desired(&postgres, Some(&existing("18"))),
-        Err(refusal)
-    );
 }
 
 #[test]

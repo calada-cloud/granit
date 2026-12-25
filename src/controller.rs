@@ -105,12 +105,20 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     );
 
     let existing = clusters.get_opt(&name).await?;
-    let desired = cluster::desired(&postgres, existing.as_ref());
+    let mut desired = cluster::desired(&postgres, existing.as_ref());
+    let source = postgres.spec.restore_from.as_ref();
+    let to_restore = source.filter(|_| existing.is_none());
+    if let (Ok(cluster), Some(source)) = (&mut desired, to_restore)
+        && let Some(refusal) = operator.backups.restore(&postgres, source, cluster).await?
+    {
+        desired = Err(refusal);
+    }
     let access = match &desired {
-        Err(Refusal::NameTaken | Refusal::RestoreNotSupported(_)) => Access::Disabled,
+        Err(refusal) if refusal.is_about_another_database() => Access::Disabled,
         Err(_) if existing.is_none() => Access::Disabled,
         _ => operator.backups.open(&postgres).await,
     };
+    let is_restoring = to_restore.is_some();
     let mut schedule_refused = None;
     let (current, refusal) = match desired {
         Ok(mut desired) => {
@@ -140,9 +148,7 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
             }
         }
         // The existing cluster, if any, is not the database that was asked for.
-        Err(refusal @ (Refusal::NameTaken | Refusal::RestoreNotSupported(_))) => {
-            (None, Some(refusal))
-        }
+        Err(refusal) if refusal.is_about_another_database() => (None, Some(refusal)),
         Err(refusal) => (existing, Some(refusal)),
     };
 
@@ -196,7 +202,7 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
             .await?;
         info!(namespace, name, "status updated");
     }
-    if access == Access::Unavailable {
+    if access == Access::Unavailable || is_restoring {
         next = next.min(STORAGE_RETRY);
     }
     Ok(Action::requeue(next))

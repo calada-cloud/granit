@@ -5,6 +5,10 @@ on:
     branches: [main]
 permissions:
   contents: read
+env:
+  K3D: https://github.com/k3d-io/k3d/releases/download/v5.8.3/k3d-linux-amd64
+  K3D_SHA256: dbaa79a76ace7f4ca230a1ff41dc7d8a5036a8ad0309e9c54f9bf3836dbe853e
+  K3S_IMAGE: rancher/k3s:v1.36.8-k3s1
 jobs:
   code:
     runs-on: ubuntu-latest
@@ -18,14 +22,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: helm/kind-action@v1
-        with:
-          cluster_name: kind
+      - run: |
+          curl -sSfL "$K3D" -o "$RUNNER_TEMP/k3d"
+          echo "$K3D_SHA256  $RUNNER_TEMP/k3d" | sha256sum --check
+          sudo install "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
+      - run: k3d cluster create granit --image "$K3S_IMAGE" --timeout 180s
       - run: ./tests/e2e.sh
   api:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: helm/kind-action@v1
+      - run: |
+          curl -sSfL "$K3D" -o "$RUNNER_TEMP/k3d"
+          echo "$K3D_SHA256  $RUNNER_TEMP/k3d" | sha256sum --check
+          sudo install "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
+      - run: k3d cluster create granit --image "$K3S_IMAGE" --timeout 180s
       - run: kubectl apply --server-side -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.31.0/config/crd/bases/postgresql.cnpg.io_clusters.yaml
       - run: ./tests/api.sh

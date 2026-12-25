@@ -57,6 +57,13 @@ pub fn build(
         set("AccessGranted", false, "NotImplemented", message.into());
     }
 
+    if observed.is_some_and(|observed| observed.outdated) {
+        let seen = previous(postgres, "Ready").and_then(|ready| ready.observed_generation);
+        if let Some(ready) = conditions.iter_mut().find(|c| c.type_ == "Ready") {
+            ready.observed_generation = Some(seen.unwrap_or(0));
+        }
+    }
+
     PostgresStatus {
         observed_generation: postgres.meta().generation,
         conditions,
@@ -80,6 +87,11 @@ fn running_version(postgres: &Postgres, refusal: Option<&Refusal>) -> String {
     }
 }
 
+fn previous<'a>(postgres: &'a Postgres, kind: &str) -> Option<&'a Condition> {
+    let status = postgres.status.as_ref()?;
+    status.conditions.iter().find(|c| c.type_ == kind)
+}
+
 fn condition(
     postgres: &Postgres,
     kind: &str,
@@ -89,11 +101,8 @@ fn condition(
     now: Timestamp,
 ) -> Condition {
     let status = if status { "True" } else { "False" };
-    let since = postgres
-        .status
-        .iter()
-        .flat_map(|previous| &previous.conditions)
-        .find(|previous| previous.type_ == kind && previous.status == status)
+    let since = previous(postgres, kind)
+        .filter(|previous| previous.status == status)
         .map(|previous| previous.last_transition_time.clone());
     Condition {
         type_: kind.into(),

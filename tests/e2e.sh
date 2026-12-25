@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# From an empty kind cluster to a query in a real database.
-# Needs docker, kind and kubectl, and a kind cluster as the current context.
+# From an empty k3d cluster to a query in a real database.
+# Needs docker, k3d and kubectl, and a k3d cluster named granit, or $K3D_CLUSTER.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cnpg=1.31.0
+k3d=${K3D_CLUSTER:-granit}
+KUBECONFIG=$(k3d kubeconfig write "$k3d")
+export KUBECONFIG
 trap '[[ $? == 0 ]] || { kubectl -n boutique get postgres,cluster,pods -o wide; kubectl -n boutique describe postgres; kubectl -n granit logs deploy/granit --tail 50; }' EXIT
 
 docker build -t granit:dev .
-kind load docker-image granit:dev --name "${KIND_CLUSTER:-kind}"
+k3d image import granit:dev --cluster "$k3d"
 kubectl apply --server-side -f "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v$cnpg/cnpg-$cnpg.yaml"
 kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager --timeout 180s
 kubectl apply -f contract/
@@ -22,7 +25,33 @@ kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-
 host=$(kubectl -n boutique get postgres boutique-db -o 'jsonpath={.status.endpoint.host}')
 password=$(kubectl -n boutique get secret boutique-db-app -o 'jsonpath={.data.password}' | base64 -d)
 image=$(kubectl -n boutique get cluster boutique-db -o 'jsonpath={.spec.imageName}')
-answer=$(kubectl -n boutique run client --rm -i --quiet --restart Never --image "$image" --env "PGPASSWORD=$password" -- \
-  psql -h "$host" -U app -d app -Atc "select 'hello from ' || current_setting('server_version_num')::int / 10000")
-[[ $answer == *"hello from 18"* ]] || { echo "FAIL query: $answer"; exit 1; }
-echo "ok   a real database answers at $host"
+kubectl -n boutique run client --image "$image" --env "PGPASSWORD=$password" --command -- sleep infinity
+kubectl -n boutique wait --for condition=Ready --timeout 60s pod/client
+expect() {
+  local answer
+  answer=$(kubectl -n boutique exec client -- bash -c \
+    'for _ in {1..20}; do pg_isready -q -t 1 -h "$0" && break; sleep 0.5; done; psql -h "$0" -U app -d app -Atc "$1"' "$host" "$3") || true
+  [[ $answer == *"$2"* ]] || { echo "FAIL $1: $answer"; exit 1; }
+  echo "ok   $1"
+}
+same() {
+  [[ $3 == "$2" ]] || { echo "FAIL $1: expected '$2', got '$3'"; exit 1; }
+  echo "ok   $1"
+}
+cluster() { kubectl -n boutique get cluster boutique-db -o 'jsonpath={.metadata.uid}'; }
+row="select 'found ' || name from orders where id = 1"
+
+expect "a real database answers at $host" "hello from 18" "select 'hello from ' || current_setting('server_version_num')::int / 10000"
+expect "a row is written" "INSERT 0 1" "create table orders (id int, name text); insert into orders values (1, 'granite')"
+uid=$(cluster)
+
+kubectl -n boutique patch postgres boutique-db --type merge -p '{"spec":{"resources":{"memory":"768Mi"}}}'
+kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-db
+same "the database has more memory" 768Mi "$(kubectl -n boutique get pods -l cnpg.io/cluster=boutique-db -o 'jsonpath={.items[*].spec.containers[0].resources.limits.memory}')"
+expect "the row survives a memory increase" "found granite" "$row"
+
+kubectl -n boutique delete postgres boutique-db
+sed 's/cpu: "2"/cpu: 250m/; s/4Gi/768Mi/; s/50Gi/1Gi/' examples/postgres.yaml | kubectl apply -f -
+kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-db
+expect "the row survives deleting and recreating the Postgres" "found granite" "$row"
+same "in the same cluster" "$uid" "$(cluster)"

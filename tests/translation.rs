@@ -2,6 +2,7 @@ use granit::{
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal, VERSION},
     contract::Postgres,
     status,
+    usage::{self, Compute, Disk},
 };
 use k8s_openapi::jiff::Timestamp;
 use kube::api::DynamicObject;
@@ -152,4 +153,152 @@ fn a_condition_keeps_its_date_until_it_changes() {
         .find(|c| c.type_ == "Ready")
         .unwrap();
     assert_eq!(ready.last_transition_time.0, later);
+}
+
+const MEBIBYTE: u64 = 1024 * 1024;
+
+fn copies(count: usize) -> Vec<String> {
+    (1..=count).map(|n| format!("boutique-db-{n}")).collect()
+}
+
+fn second(second: i64) -> Timestamp {
+    Timestamp::from_second(second).unwrap()
+}
+
+fn compute(copy: &str, millicores: u64, mebibytes: u64, at: i64) -> Compute {
+    Compute {
+        copy: copy.into(),
+        nanocores: Some(millicores * 1_000_000),
+        memory_bytes: Some(mebibytes * MEBIBYTE),
+        at: second(at),
+    }
+}
+
+fn disk(copy: &str, mebibytes: u64, at: i64) -> Disk {
+    Disk {
+        copy: copy.into(),
+        bytes: mebibytes * MEBIBYTE,
+        at: second(at),
+    }
+}
+
+#[test]
+fn usage_is_the_sum_of_the_copies_at_the_oldest_measure() {
+    let usage = usage::total(
+        &copies(2),
+        &[
+            compute("boutique-db-1", 60, 46, 100),
+            compute("boutique-db-2", 15, 30, 90),
+        ],
+        &[
+            disk("boutique-db-1", 73, 110),
+            disk("boutique-db-2", 73, 111),
+        ],
+    )
+    .unwrap();
+    assert_eq!(usage.cpu.as_deref(), Some("75m"));
+    assert_eq!(usage.memory.as_deref(), Some("76Mi"));
+    assert_eq!(usage.storage.as_deref(), Some("146Mi"));
+    assert_eq!(usage.measured_at.0, second(90));
+}
+
+#[test]
+fn a_value_missing_for_one_copy_is_left_out() {
+    let both = [
+        compute("boutique-db-1", 60, 46, 100),
+        compute("boutique-db-2", 15, 30, 90),
+    ];
+    let usage = usage::total(&copies(2), &both, &[disk("boutique-db-1", 73, 80)]).unwrap();
+    assert_eq!(usage.storage, None);
+    assert_eq!(usage.memory.as_deref(), Some("76Mi"));
+    assert_eq!(usage.measured_at.0, second(90));
+
+    let mut without_cpu = both.clone();
+    without_cpu[1].nanocores = None;
+    let usage = usage::total(&copies(2), &without_cpu, &[]).unwrap();
+    assert_eq!(usage.cpu, None);
+    assert_eq!(usage.memory.as_deref(), Some("76Mi"));
+
+    let disks = [
+        disk("boutique-db-1", 73, 110),
+        disk("boutique-db-2", 73, 111),
+    ];
+    let usage = usage::total(&copies(2), &both[..1], &disks).unwrap();
+    assert_eq!((usage.cpu, usage.memory), (None, None));
+    assert_eq!(usage.measured_at.0, second(110));
+}
+
+#[test]
+fn no_measure_means_no_usage() {
+    assert_eq!(usage::total(&copies(1), &[], &[]), None);
+    assert_eq!(usage::total(&[], &[], &[]), None);
+    let status = status::build(
+        &example(),
+        Some(&observed("True")),
+        None,
+        Timestamp::UNIX_EPOCH,
+    );
+    let status = serde_json::to_value(status).unwrap();
+    assert!(status.get("usage").is_none());
+}
+
+#[test]
+fn pod_metrics_add_up_their_containers() {
+    let pod = |containers: serde_json::Value| -> DynamicObject {
+        serde_json::from_value(json!({
+            "apiVersion": "metrics.k8s.io/v1beta1",
+            "kind": "PodMetrics",
+            "metadata": { "name": "boutique-db-1" },
+            "timestamp": "1970-01-01T00:01:40Z",
+            "containers": containers,
+        }))
+        .unwrap()
+    };
+    let measured = usage::read_compute(pod(json!([
+        { "name": "postgres", "usage": { "cpu": "59437473n", "memory": "46688Ki" } },
+        { "name": "sidecar", "usage": { "cpu": "2m", "memory": "1024" } },
+    ])))
+    .unwrap();
+    assert_eq!(measured.nanocores, Some(61_437_473));
+    assert_eq!(measured.memory_bytes, Some(46_689 * 1024));
+    assert_eq!(measured.at, second(100));
+
+    let unreadable = json!([{ "name": "postgres", "usage": { "cpu": "?", "memory": "1Ki" } }]);
+    let measured = usage::read_compute(pod(unreadable)).unwrap();
+    assert_eq!(
+        (measured.nanocores, measured.memory_bytes),
+        (None, Some(1024))
+    );
+}
+
+#[test]
+fn disk_use_is_the_databases_and_the_wal() {
+    let exporter = r#"# HELP cnpg_pg_database_size_bytes Disk space used by the database
+cnpg_collector_last_collection_error 0
+cnpg_collector_pg_wal{value="count"} 3
+cnpg_collector_pg_wal{value="size"} 5.0331648e+07
+cnpg_collector_pg_wal{value="volume_size"} NaN
+cnpg_pg_database_size_bytes{datname="app"} 8.124095e+06
+cnpg_pg_database_size_bytes{datname="post gres"} 8.099519e+06
+"#;
+    assert_eq!(usage::read_disk(exporter), Some(66_555_262));
+
+    let failed = exporter.replace("collection_error 0", "collection_error 1");
+    assert_eq!(usage::read_disk(&failed), None);
+    let without_wal = exporter.replace(r#"value="size""#, r#"value="other""#);
+    assert_eq!(usage::read_disk(&without_wal), None);
+    assert_eq!(usage::read_disk(""), None);
+}
+
+#[test]
+fn an_instance_without_an_address_does_not_hide_the_status() {
+    let mut cluster = existing("18");
+    cluster.data = json!({ "status": {
+        "phase": "Cluster in healthy state",
+        "instanceNames": ["boutique-db-1"],
+        "instancesReportedState": { "boutique-db-1": { "ip": "", "isPrimary": false } },
+    } });
+    let observed = Observed::read(&cluster);
+    assert_eq!(observed.phase.as_deref(), Some("Cluster in healthy state"));
+    assert_eq!(observed.instance_names, copies(1));
 }

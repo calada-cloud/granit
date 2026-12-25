@@ -77,6 +77,7 @@ pub fn build(
         }),
         version: running.then(|| running_version(postgres, refusal)),
         ready_replicas: observed.map(|observed| observed.ready_instances.unwrap_or(0)),
+        usage: None,
     }
 }
 

@@ -18,17 +18,28 @@ use tracing::{info, warn};
 
 use crate::{
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal},
-    contract::Postgres,
+    contract::{Postgres, PostgresStatus},
     status,
+    usage::Meter,
 };
 
 const RESYNC: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(10);
 
+pub struct Operator {
+    client: Client,
+    meter: Meter,
+}
+
 pub async fn run(client: Client) -> anyhow::Result<()> {
     let databases = Api::<Postgres>::all(client.clone());
     let clusters = Api::<DynamicObject>::all_with(client.clone(), &cluster::resource());
     let managed = watcher::Config::default().labels(&format!("{MANAGED_BY}={MANAGER}"));
+
+    let operator = Operator {
+        meter: Meter::new(client.clone(), RESYNC),
+        client,
+    };
 
     info!("granit is watching");
     Controller::new(databases, watcher::Config::default())
@@ -37,7 +48,7 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
             Some(ObjectRef::<Postgres>::new(&cluster.name_any()).within(&namespace))
         })
         .shutdown_on_signal()
-        .run(reconcile, on_error, Arc::new(client))
+        .run(reconcile, on_error, Arc::new(operator))
         .for_each(|result| async move {
             if let Err(error) = result {
                 warn!(%error, "reconciliation failed");
@@ -47,14 +58,17 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn reconcile(postgres: Arc<Postgres>, client: Arc<Client>) -> kube::Result<Action> {
+pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube::Result<Action> {
     if postgres.metadata.deletion_timestamp.is_some() {
         return Ok(Action::await_change());
     }
     let name = postgres.name_any();
     let namespace = postgres.namespace().unwrap_or_default();
-    let clusters =
-        Api::<DynamicObject>::namespaced_with((*client).clone(), &namespace, &cluster::resource());
+    let clusters = Api::<DynamicObject>::namespaced_with(
+        operator.client.clone(),
+        &namespace,
+        &cluster::resource(),
+    );
 
     let existing = clusters.get_opt(&name).await?;
     let (current, refusal) = match cluster::desired(&postgres, existing.as_ref()) {
@@ -83,14 +97,29 @@ pub async fn reconcile(postgres: Arc<Postgres>, client: Arc<Client>) -> kube::Re
 
     let observed = current.as_ref().map(Observed::read);
     let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap_or_default();
-    let wanted = status::build(&postgres, observed.as_ref(), refusal.as_ref(), now);
+    let usage = match &observed {
+        Some(observed) => {
+            let uid = postgres.uid().unwrap_or_default();
+            let measured = operator.meter.measure(&uid, &namespace, &name, observed);
+            let published = postgres
+                .status
+                .as_ref()
+                .and_then(|status| status.usage.clone());
+            measured.await.or(published)
+        }
+        None => None,
+    };
+    let wanted = PostgresStatus {
+        usage,
+        ..status::build(&postgres, observed.as_ref(), refusal.as_ref(), now)
+    };
     if postgres.status.as_ref() != Some(&wanted) {
         let patch = json!({
             "apiVersion": "calada.cloud/v1alpha1",
             "kind": "Postgres",
             "status": wanted,
         });
-        Api::<Postgres>::namespaced((*client).clone(), &namespace)
+        Api::<Postgres>::namespaced(operator.client.clone(), &namespace)
             .patch_status(
                 &name,
                 &PatchParams::apply(MANAGER).force(),
@@ -102,6 +131,6 @@ pub async fn reconcile(postgres: Arc<Postgres>, client: Arc<Client>) -> kube::Re
     Ok(Action::requeue(RESYNC))
 }
 
-fn on_error(_: Arc<Postgres>, _: &kube::Error, _: Arc<Client>) -> Action {
+fn on_error(_: Arc<Postgres>, _: &kube::Error, _: Arc<Operator>) -> Action {
     Action::requeue(RETRY)
 }

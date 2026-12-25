@@ -14,48 +14,82 @@ use kube::{
     },
 };
 use serde_json::json;
+use tokio::time::interval;
 use tracing::{info, warn};
 
 use crate::{
+    backup::{self, Access, Backups},
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal},
     contract::{Postgres, PostgresStatus},
     status,
+    storage::Storage,
     usage::{Measure, Meter},
 };
 
 const RESYNC: Duration = Duration::from_secs(300);
 const RETRY: Duration = Duration::from_secs(10);
+const STORAGE_RETRY: Duration = Duration::from_secs(60);
 
 pub struct Operator {
     client: Client,
     meter: Meter,
+    backups: Backups,
 }
 
 pub async fn run(client: Client) -> anyhow::Result<()> {
+    let storage = Storage::from_env(client.clone())?;
+    if storage.is_none() {
+        warn!("no backup storage: databases are not backed up");
+    }
     let databases = Api::<Postgres>::all(client.clone());
     let clusters = Api::<DynamicObject>::all_with(client.clone(), &cluster::resource());
     let managed = watcher::Config::default().labels(&format!("{MANAGED_BY}={MANAGER}"));
 
-    let operator = Operator {
+    let operator = Arc::new(Operator {
         meter: Meter::new(client.clone(), RESYNC),
+        backups: Backups::new(client.clone(), storage),
         client,
-    };
+    });
+    let backups = Api::<DynamicObject>::all_with(operator.client.clone(), &backup::resource());
 
     info!("granit is watching");
-    Controller::new(databases, watcher::Config::default())
+    let controller = Controller::new(databases, watcher::Config::default())
         .watches_with(clusters, cluster::resource(), managed, |cluster| {
             let namespace = cluster.namespace()?;
             Some(ObjectRef::<Postgres>::new(&cluster.name_any()).within(&namespace))
         })
+        .watches_with(
+            backups,
+            backup::resource(),
+            watcher::Config::default(),
+            |backup| {
+                let namespace = backup.namespace()?;
+                let cluster = backup::cluster_of(&backup)?;
+                Some(ObjectRef::<Postgres>::new(cluster).within(&namespace))
+            },
+        )
         .shutdown_on_signal()
-        .run(reconcile, on_error, Arc::new(operator))
+        .run(reconcile, on_error, Arc::clone(&operator))
         .for_each(|result| async move {
             if let Err(error) = result {
                 warn!(%error, "reconciliation failed");
             }
-        })
-        .await;
+        });
+    tokio::select! {
+        () = controller => {}
+        () = keep_backups_open(&operator.backups) => {}
+    }
     Ok(())
+}
+
+async fn keep_backups_open(backups: &Backups) {
+    let mut ticks = interval(RESYNC);
+    loop {
+        ticks.tick().await;
+        if let Err(error) = backups.renew().await {
+            warn!(%error, "backup credentials were not renewed");
+        }
+    }
 }
 
 pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube::Result<Action> {
@@ -71,8 +105,19 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     );
 
     let existing = clusters.get_opt(&name).await?;
-    let (current, refusal) = match cluster::desired(&postgres, existing.as_ref()) {
-        Ok(desired) => {
+    let desired = cluster::desired(&postgres, existing.as_ref());
+    let access = match &desired {
+        Err(Refusal::NameTaken | Refusal::RestoreNotSupported(_)) => Access::Disabled,
+        Err(_) if existing.is_none() => Access::Disabled,
+        _ => operator.backups.open(&postgres).await,
+    };
+    let mut schedule_refused = None;
+    let (current, refusal) = match desired {
+        Ok(mut desired) => {
+            operator
+                .backups
+                .prepare(&postgres, existing.as_ref(), access, &mut desired)
+                .await?;
             // Forced only on a cluster already known to be ours.
             let mut params = PatchParams::apply(MANAGER);
             params.force = existing.is_some();
@@ -80,7 +125,13 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
                 .patch(&name, &params, &Patch::Apply(&desired))
                 .await
             {
-                Ok(applied) => (Some(applied), None),
+                Ok(applied) => {
+                    schedule_refused = operator
+                        .backups
+                        .schedule(&postgres, &applied, access)
+                        .await?;
+                    (Some(applied), None)
+                }
                 Err(kube::Error::Api(error)) if matches!(error.code, 400 | 403 | 422) => (
                     existing,
                     Some(Refusal::RefusedByEngine(error.message.clone())),
@@ -95,7 +146,16 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
         Err(refusal) => (existing, Some(refusal)),
     };
 
-    let observed = current.as_ref().map(Observed::read);
+    let observed = match &current {
+        Some(cluster) => {
+            let backups = operator.backups.report(cluster, access, schedule_refused);
+            Some(Observed {
+                backups: backups.await?,
+                ..Observed::read(cluster)
+            })
+        }
+        None => None,
+    };
     let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap_or_default();
     let mut next = RESYNC;
     let usage = match &observed {
@@ -135,6 +195,9 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
             )
             .await?;
         info!(namespace, name, "status updated");
+    }
+    if access == Access::Unavailable {
+        next = next.min(STORAGE_RETRY);
     }
     Ok(Action::requeue(next))
 }

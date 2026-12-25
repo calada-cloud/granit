@@ -15,6 +15,15 @@ kubectl apply --server-side -f "https://github.com/cloudnative-pg/cloudnative-pg
 kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager --timeout 180s
 kubectl apply -f contract/
 kubectl wait --for condition=Established --timeout 60s crd postgreses.calada.cloud
+kubectl apply -f tests/storage.yaml
+kubectl -n storage rollout status deploy/rustfs --timeout 120s
+postgres=$(grep -o 'ghcr.io/cloudnative-pg/postgresql:18[^"]*' src/cluster.rs)
+s3() { # s3 <python using s3> : as the platform
+  kubectl -n storage exec -i tools -- python3 -c "import boto3; s3 = boto3.client('s3', endpoint_url='http://rustfs:9000', region_name='us-east-1', aws_access_key_id='platform-test', aws_secret_access_key='platform-test-secret'); $1"
+}
+kubectl -n storage run tools --image "$postgres" --command -- sleep infinity
+kubectl -n storage wait --for condition=Ready --timeout 180s pod/tools
+s3 "s3.create_bucket(Bucket='backups'); s3.put_object(Bucket='backups', Key='other/other-db/base', Body=b'theirs')"
 kubectl apply -f deploy/granit.yaml
 kubectl -n granit rollout status deploy/granit --timeout 120s
 
@@ -24,8 +33,7 @@ kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-
 
 host=$(kubectl -n boutique get postgres boutique-db -o 'jsonpath={.status.endpoint.host}')
 password=$(kubectl -n boutique get secret boutique-db-app -o 'jsonpath={.data.password}' | base64 -d)
-image=$(kubectl -n boutique get cluster boutique-db -o 'jsonpath={.spec.imageName}')
-kubectl -n boutique run client --image "$image" --env "PGPASSWORD=$password" --command -- sleep infinity
+kubectl -n boutique run client --image "$postgres" --env "PGPASSWORD=$password" --command -- sleep infinity
 kubectl -n boutique wait --for condition=Ready --timeout 60s pod/client
 expect() {
   local answer
@@ -44,6 +52,24 @@ row="select 'found ' || name from orders where id = 1"
 expect "a real database answers at $host" "hello from 18" "select 'hello from ' || current_setting('server_version_num')::int / 10000"
 expect "a row is written" "INSERT 0 1" "create table orders (id int, name text); insert into orders values (1, 'granite')"
 uid=$(cluster)
+
+kubectl -n boutique wait --for condition=BackedUp --timeout 300s postgres/boutique-db
+last=$(kubectl -n boutique get postgres boutique-db -o 'jsonpath={.status.lastBackupAt}')
+same "the last backup is the one the engine confirms" "$last" "$(kubectl -n boutique get backups -o 'jsonpath={.items[0].status.stoppedAt}')"
+[[ $(s3 "print([o['Key'] for o in s3.list_objects_v2(Bucket='backups', Prefix='boutique/')['Contents']])") == *data.tar.gz* ]] || { echo "FAIL the backup is in the bucket"; exit 1; }
+echo "ok   the backup is in the bucket, taken at $last"
+key() { kubectl -n boutique get secret granit-backup -o "jsonpath={.data.$1}" | base64 -d; }
+as_project() { # as_project <python using s3> : with the credentials of boutique
+  kubectl -n storage exec -i tools -- env "K=$(key ACCESS_KEY_ID)" "S=$(key SECRET_ACCESS_KEY)" "T=$(key SESSION_TOKEN)" python3 -c "import boto3, os; s3 = boto3.client('s3', endpoint_url='http://rustfs:9000', region_name='us-east-1', aws_access_key_id=os.environ['K'], aws_secret_access_key=os.environ['S'], aws_session_token=os.environ['T']); $1" 2>&1 || true
+}
+[[ $(as_project "print(len(s3.list_objects_v2(Bucket='backups', Prefix='boutique/')['Contents']) > 0)") == True ]] || { echo "FAIL a project reads its own backups"; exit 1; }
+[[ $(as_project "print(s3.get_object(Bucket='backups', Key='other/other-db/base')['Body'].read())") == *AccessDenied* ]] || { echo "FAIL a project cannot read the backups of another"; exit 1; }
+echo "ok   a project reads its own backups and not those of another"
+
+kubectl -n boutique patch postgres boutique-db --type merge -p '{"spec":{"backup":{"schedule":"30 1 * * *","retentionDays":30}}}'
+kubectl -n boutique wait --for 'jsonpath={.spec.schedule}=0 30 1 * * *' --timeout 30s scheduledbackup/boutique-db
+kubectl -n boutique wait --for 'jsonpath={.spec.backup.retentionPolicy}=30d' --timeout 30s cluster/boutique-db
+same "a new schedule and retention reach the same cluster" "$uid" "$(cluster)"
 
 kubectl -n boutique patch postgres boutique-db --type merge -p '{"spec":{"resources":{"memory":"768Mi"}}}'
 kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-db

@@ -43,9 +43,22 @@ pub struct Resources {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Backup {
     #[serde(default = "yes")]
     pub enabled: bool,
+    #[serde(default = "every_night")]
+    pub schedule: String,
+    #[serde(default = "two_weeks")]
+    pub retention_days: u16,
+}
+
+fn every_night() -> String {
+    "0 3 * * *".into()
+}
+
+fn two_weeks() -> u16 {
+    14
 }
 
 fn yes() -> bool {
@@ -54,7 +67,11 @@ fn yes() -> bool {
 
 impl Default for Backup {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: yes(),
+            schedule: every_night(),
+            retention_days: two_weeks(),
+        }
     }
 }
 
@@ -83,6 +100,8 @@ pub struct PostgresStatus {
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready_replicas: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_backup_at: Option<Time>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
 }

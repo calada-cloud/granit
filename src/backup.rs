@@ -10,8 +10,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    cluster::{self, MANAGED_BY, MANAGER, Observed},
-    contract::Postgres,
+    cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal},
+    contract::{Postgres, RestoreFrom},
+    restore,
     storage::{ACCESS_KEY_ID, Location, REGION, SECRET, SECRET_ACCESS_KEY, SESSION_TOKEN, Storage},
 };
 
@@ -147,14 +148,47 @@ struct BackupStatus {
     phase: String,
     error: Option<String>,
     stopped_at: Option<Time>,
+    backup_id: String,
+    server_name: String,
+    destination_path: String,
 }
 
-pub fn report(cluster: &DynamicObject, backups: &[DynamicObject]) -> Report {
-    let name = cluster.name_any();
-    let mut backups: Vec<_> = backups
-        .iter()
-        .filter(|backup| cluster_of(backup) == Some(&name))
-        .filter(|backup| backup.creation_timestamp() >= cluster.creation_timestamp())
+#[derive(Clone, Debug, PartialEq)]
+pub struct Success {
+    pub id: String,
+    pub archive: String,
+    pub folder: String,
+    pub ended_at: Timestamp,
+}
+
+pub fn successes<'a>(
+    cluster: &'a DynamicObject,
+    backups: &'a [DynamicObject],
+) -> impl Iterator<Item = Success> + 'a {
+    of(cluster, backups).filter_map(|backup| {
+        let status = read(backup);
+        (status.phase == "completed").then_some(())?;
+        Some(Success {
+            id: status.backup_id,
+            archive: status.server_name,
+            folder: status.destination_path,
+            ended_at: status.stopped_at?.0,
+        })
+    })
+}
+
+fn of<'a>(
+    cluster: &'a DynamicObject,
+    backups: &'a [DynamicObject],
+) -> impl Iterator<Item = &'a DynamicObject> {
+    backups.iter().filter(|backup| {
+        cluster_of(backup) == cluster.metadata.name.as_deref()
+            && backup.creation_timestamp() >= cluster.creation_timestamp()
+    })
+}
+
+pub fn report(cluster: &DynamicObject, objects: &[DynamicObject]) -> Report {
+    let mut backups: Vec<_> = of(cluster, objects)
         .map(|backup| (backup.creation_timestamp(), backup.name_any(), read(backup)))
         .collect();
     backups.sort_by(|(left, ..), (right, ..)| right.cmp(left));
@@ -169,10 +203,8 @@ pub fn report(cluster: &DynamicObject, backups: &[DynamicObject]) -> Report {
             }
             _ => None,
         });
-    let last_success = backups
-        .iter()
-        .filter(|(.., backup)| backup.phase == "completed")
-        .filter_map(|(.., backup)| backup.stopped_at.as_ref().map(|time| time.0))
+    let last_success = successes(cluster, objects)
+        .map(|success| success.ended_at)
         .max();
     Report {
         state: state.unwrap_or(State::Waiting),
@@ -186,6 +218,11 @@ fn read(backup: &DynamicObject) -> BackupStatus {
         .get("status")
         .and_then(|status| serde_json::from_value(status.clone()).ok())
         .unwrap_or_default()
+}
+
+pub async fn list(client: &Client, namespace: &str) -> kube::Result<Vec<DynamicObject>> {
+    let backups = Api::<DynamicObject>::namespaced_with(client.clone(), namespace, &resource());
+    Ok(backups.list(&ListParams::default()).await?.items)
 }
 
 pub struct Backups {
@@ -212,6 +249,28 @@ impl Backups {
         }
     }
 
+    pub async fn restore(
+        &self,
+        postgres: &Postgres,
+        source: &RestoreFrom,
+        desired: &mut Value,
+    ) -> kube::Result<Option<Refusal>> {
+        let namespace = postgres.namespace().unwrap_or_default();
+        let Some(storage) = &self.storage else {
+            return Ok(Some(Refusal::RestoreStorageUnavailable));
+        };
+        let chosen = restore::find(&self.client, postgres, source, &storage.location).await?;
+        let chosen = match chosen {
+            Ok(chosen) => chosen,
+            Err(refusal) => return Ok(Some(refusal)),
+        };
+        if storage.open(&namespace).await.is_none() {
+            return Ok(Some(Refusal::RestoreStorageUnavailable));
+        }
+        restore::attach(desired, &storage.location, &namespace, &chosen);
+        Ok(None)
+    }
+
     pub async fn prepare(
         &self,
         postgres: &Postgres,
@@ -220,7 +279,7 @@ impl Backups {
         desired: &mut Value,
     ) -> kube::Result<()> {
         let archive = archive_of(postgres, existing, Timestamp::now());
-        desired["metadata"]["annotations"] = json!({ ARCHIVE: archive });
+        desired["metadata"]["annotations"][ARCHIVE] = json!(archive);
         let archived = existing.filter(|cluster| is_archived(cluster));
         if access.is_off() {
             if let Some(cluster) = archived {
@@ -261,10 +320,8 @@ impl Backups {
         refused: Option<String>,
     ) -> kube::Result<Report> {
         let namespace = cluster.namespace().unwrap_or_default();
-        let backups =
-            Api::<DynamicObject>::namespaced_with(self.client.clone(), &namespace, &resource());
-        let backups = backups.list(&ListParams::default()).await?;
-        let report = report(cluster, &backups.items);
+        let backups = list(&self.client, &namespace).await?;
+        let report = report(cluster, &backups);
         let state = match (access, refused) {
             (Access::NotConfigured, _) => State::NotConfigured,
             (Access::Unavailable, _) => State::StorageUnavailable,

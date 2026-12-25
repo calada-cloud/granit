@@ -78,6 +78,8 @@ impl Default for Backup {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RestoreFrom {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<Time>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

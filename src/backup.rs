@@ -142,24 +142,24 @@ pub fn report(cluster: &DynamicObject, backups: &[DynamicObject]) -> Report {
         .iter()
         .filter(|backup| cluster_of(backup) == Some(&name))
         .filter(|backup| backup.creation_timestamp() >= cluster.creation_timestamp())
-        .map(|backup| (backup.creation_timestamp(), read(backup)))
+        .map(|backup| (backup.creation_timestamp(), backup.name_any(), read(backup)))
         .collect();
-    backups.sort_by(|(left, _), (right, _)| right.cmp(left));
+    backups.sort_by(|(left, ..), (right, ..)| right.cmp(left));
 
     let state = backups
         .iter()
-        .find_map(|(_, backup)| match backup.phase.as_str() {
+        .find_map(|(_, name, backup)| match backup.phase.as_str() {
             "completed" => Some(State::Succeeded),
             "failed" | "walArchivingFailing" => {
                 let error = backup.error.as_deref().unwrap_or("no reason was given");
-                Some(State::Failed(error.into()))
+                Some(State::Failed(format!("{name}: {error}")))
             }
             _ => None,
         });
     let last_success = backups
         .iter()
-        .filter(|(_, backup)| backup.phase == "completed")
-        .filter_map(|(_, backup)| backup.stopped_at.as_ref().map(|time| time.0))
+        .filter(|(.., backup)| backup.phase == "completed")
+        .filter_map(|(.., backup)| backup.stopped_at.as_ref().map(|time| time.0))
         .max();
     Report {
         state: state.unwrap_or(State::Waiting),

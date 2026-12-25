@@ -102,7 +102,10 @@ fn backed_up(state: &State) -> (&'static str, String) {
         ),
         State::Waiting => ("Waiting", "the first backup has not finished yet".into()),
         State::Succeeded => ("Succeeded", "the last backup succeeded".into()),
-        State::Failed(error) => ("Failed", format!("the last backup failed: {error}")),
+        State::Failed(error) => (
+            "Failed",
+            format!("the last backup failed, the logs of the database say why. {error}"),
+        ),
     }
 }
 

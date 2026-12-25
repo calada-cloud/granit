@@ -156,7 +156,12 @@ echo "ok   the use is reported: $(usage cpu) CPU, $(usage memory) memory, $(usag
 # Restarting the store forgets every temporary credential: only new ones work.
 kubectl -n storage rollout restart deploy/rustfs
 kubectl -n storage rollout status deploy/rustfs --timeout 120s
-s3 "s3.create_bucket(Bucket='backups')"
+# A pod can be ready before its Service leads to it.
+tries=0
+until s3 "s3.create_bucket(Bucket='backups')"; do
+  ((++tries < 10))
+  sleep 1
+done
 kubectl -n granit rollout restart deploy/granit
 kubectl -n granit rollout status deploy/granit --timeout 120s
 kubectl create -f - <<'Y'

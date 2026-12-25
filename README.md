@@ -55,6 +55,21 @@ To remove everything:
 k3d cluster delete granit
 ```
 
+## Installing a published version
+
+The image is `ghcr.io/calada-cloud/granit`, for `linux/amd64` and `linux/arm64`. Every commit of `main` has a tag with its full SHA, every release `v1.2.3` has the tag `1.2.3`. A tag never moves.
+
+[CloudNativePG](https://cloudnative-pg.io) 1.31 has to be installed first. Then, with `ref` set to a commit SHA of `main`:
+
+```sh
+ref=<commit SHA>
+source=https://raw.githubusercontent.com/calada-cloud/granit/$ref
+kubectl apply -f "$source/contract/postgres.yaml"
+curl -sSfL "$source/deploy/granit.yaml" | sed "s|granit:dev|ghcr.io/calada-cloud/granit:$ref|" | kubectl apply -f -
+```
+
+For a release, use `v1.2.3` in the two URLs and `1.2.3` as the image tag.
+
 ## Status conditions
 
 | Condition | Meaning |

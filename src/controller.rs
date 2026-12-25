@@ -20,7 +20,7 @@ use crate::{
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal},
     contract::{Postgres, PostgresStatus},
     status,
-    usage::Meter,
+    usage::{Measure, Meter},
 };
 
 const RESYNC: Duration = Duration::from_secs(300);
@@ -97,6 +97,7 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
 
     let observed = current.as_ref().map(Observed::read);
     let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap_or_default();
+    let mut next = RESYNC;
     let usage = match &observed {
         Some(observed) => {
             let uid = postgres.uid().unwrap_or_default();
@@ -105,7 +106,14 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
                 .status
                 .as_ref()
                 .and_then(|status| status.usage.clone());
-            measured.await.or(published)
+            match measured.await {
+                Measure::Done(usage) => Some(usage),
+                Measure::NotNow => published,
+                Measure::WarmingUp => {
+                    next = RETRY;
+                    published
+                }
+            }
         }
         None => None,
     };
@@ -128,7 +136,7 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
             .await?;
         info!(namespace, name, "status updated");
     }
-    Ok(Action::requeue(RESYNC))
+    Ok(Action::requeue(next))
 }
 
 fn on_error(_: Arc<Postgres>, _: &kube::Error, _: Arc<Operator>) -> Action {

@@ -30,6 +30,7 @@ const EXPORTER_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPORTER_LIMIT: usize = 4 * 1024 * 1024;
 const NANOCORES_PER_MILLICORE: u64 = 1_000_000;
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
+const WARM_UP: Duration = Duration::from_secs(90);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Compute {
@@ -173,11 +174,19 @@ fn size(value: &str) -> Option<u64> {
     (size.is_finite() && size >= 0.0).then_some(size as u64)
 }
 
+#[derive(Debug)]
+pub enum Measure {
+    Done(Usage),
+    NotNow,
+    WarmingUp,
+}
+
 pub struct Meter {
     client: Client,
     http: HttpClient<HttpConnector, Empty<&'static [u8]>>,
     interval: Duration,
     measured: Mutex<HashMap<String, Instant>>,
+    warming_up: Mutex<HashMap<String, Instant>>,
 }
 
 impl Meter {
@@ -187,6 +196,7 @@ impl Meter {
             http: HttpClient::builder(TokioExecutor::new()).build_http(),
             interval,
             measured: Mutex::default(),
+            warming_up: Mutex::default(),
         }
     }
 
@@ -196,14 +206,29 @@ impl Meter {
         namespace: &str,
         name: &str,
         observed: &Observed,
-    ) -> Option<Usage> {
+    ) -> Measure {
         if !observed.is_ready() || self.is_recent(uid) {
-            return None;
+            return Measure::NotNow;
         }
         let (compute, disks) = futures::join!(self.compute(namespace, name), self.disks(observed));
-        let usage = total(&observed.instance_names, &compute, &disks)?;
+        let usage = total(&observed.instance_names, &compute, &disks);
+        if !usage.as_ref().is_some_and(Usage::is_complete) && self.is_warming_up(uid) {
+            return Measure::WarmingUp;
+        }
+        let Some(usage) = usage else {
+            return Measure::NotNow;
+        };
         self.remember(uid);
-        Some(usage)
+        Measure::Done(usage)
+    }
+
+    fn is_warming_up(&self, uid: &str) -> bool {
+        let mut warming_up = self
+            .warming_up
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let since = warming_up.entry(uid.into()).or_insert_with(Instant::now);
+        since.elapsed() < WARM_UP
     }
 
     fn is_recent(&self, uid: &str) -> bool {

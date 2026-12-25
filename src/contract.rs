@@ -99,6 +99,12 @@ pub struct Usage {
     pub measured_at: Time,
 }
 
+impl Usage {
+    pub fn is_complete(&self) -> bool {
+        self.cpu.is_some() && self.memory.is_some() && self.storage.is_some()
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Endpoint {
     pub host: String,

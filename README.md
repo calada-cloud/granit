@@ -77,7 +77,7 @@ granit refuses restores and major version upgrades for now, and reports it in `A
 | `storage` | The CloudNativePG exporter of each copy, on port 9187: the size of the databases plus the write-ahead log. Logs and temporary files are not counted. |
 | `measuredAt` | The time of the oldest measure in the total. |
 
-A value that could not be measured for every copy is left out. When nothing can be measured, the last usage stays, with its date. A network policy that isolates the databases must let granit reach port 9187.
+The first measure waits up to 90 seconds for all the values. After that, a value that could not be measured for every copy is left out. When nothing can be measured, the last usage stays, with its date. A network policy that isolates the databases must let granit reach port 9187.
 
 ## Deleting a database
 

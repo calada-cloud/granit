@@ -86,3 +86,18 @@ usage() { kubectl -n boutique get postgres boutique-db -o "jsonpath={.status.usa
 kubectl -n boutique wait --for 'jsonpath={.status.usage.memory}' --timeout 420s postgres/boutique-db
 kubectl -n boutique wait --for 'jsonpath={.status.usage.measuredAt}' --timeout 10s postgres/boutique-db
 echo "ok   the use is reported: $(usage cpu) CPU, $(usage memory) memory, $(usage storage) storage at $(usage measuredAt)"
+
+# Restarting the store forgets every temporary credential: only new ones work.
+kubectl -n storage rollout restart deploy/rustfs
+kubectl -n storage rollout status deploy/rustfs --timeout 120s
+s3 "s3.create_bucket(Bucket='backups')"
+kubectl -n granit rollout restart deploy/granit
+kubectl -n granit rollout status deploy/granit --timeout 120s
+kubectl create -f - <<'Y'
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata: { name: after-renewal, namespace: boutique }
+spec: { cluster: { name: boutique-db } }
+Y
+kubectl -n boutique wait --for 'jsonpath={.status.phase}=completed' --timeout 300s backup/after-renewal
+echo "ok   the running database uses the renewed credentials"

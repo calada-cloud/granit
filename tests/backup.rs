@@ -1,9 +1,10 @@
+use aws_sdk_sts::{error::SdkError, operation::assume_role::AssumeRoleError};
 use granit::{
-    backup::{self, ARCHIVE, Access, Report, State},
+    backup::{self, ARCHIVE, Access, CREDENTIALS, Report, State},
     cluster::{self, Observed},
     contract::{Postgres, PostgresStatus},
     status,
-    storage::Location,
+    storage::{self, Location},
 };
 use k8s_openapi::jiff::Timestamp;
 use kube::api::DynamicObject;
@@ -165,14 +166,14 @@ fn a_missing_storage_is_said_out_loud() {
 #[test]
 fn the_schedule_and_the_retention_reach_the_engine() {
     let mut postgres = example();
-    let nightly = backup::schedule(&postgres, &running_cluster(), Access::Open);
+    let nightly = backup::schedule(&postgres, &running_cluster(), Access::Open(1));
     assert_eq!(nightly["spec"]["schedule"], "0 0 3 * * *");
     assert_eq!(nightly["spec"]["immediate"], true);
     assert_eq!(nightly["spec"]["suspend"], false);
 
     postgres.spec.backup.schedule = "30 1 * * 0".into();
     postgres.spec.backup.retention_days = 30;
-    let weekly = backup::schedule(&postgres, &running_cluster(), Access::Open);
+    let weekly = backup::schedule(&postgres, &running_cluster(), Access::Open(1));
     assert_eq!(weekly["spec"]["schedule"], "0 30 1 * * 0");
 
     let mut desired = cluster::desired(&postgres, None).unwrap();
@@ -224,4 +225,39 @@ fn the_cluster_names_the_credentials_and_never_holds_them() {
         assert_eq!(reference["name"], "granit-backup");
         assert_eq!(reference.as_object().unwrap().len(), 2);
     }
+}
+
+#[test]
+fn renewed_credentials_change_the_cluster_so_that_the_engine_reads_them() {
+    let mut cluster = running_cluster();
+    let annotations = cluster.metadata.annotations.as_mut().unwrap();
+    annotations.insert(CREDENTIALS.into(), "1".into());
+    let after = |access| backup::credentials(access, Some(&cluster));
+    assert_eq!(after(Access::Open(2)).as_deref(), Some("2"));
+    assert_eq!(after(Access::Unavailable).as_deref(), Some("1"));
+}
+
+#[test]
+fn credentials_are_renewed_while_a_backup_is_written_or_read() {
+    let cluster = |spec: Value, ready: &str| {
+        let conditions = json!([{ "type": "Ready", "status": ready }]);
+        object(json!({
+            "metadata": { "name": "boutique-db" },
+            "spec": spec,
+            "status": { "conditions": conditions },
+        }))
+    };
+    let archived = json!({ "backup": { "barmanObjectStore": {} } });
+    let restored = json!({ "externalClusters": [] });
+    assert!(backup::needs_storage(&cluster(archived, "True")));
+    assert!(backup::needs_storage(&cluster(restored.clone(), "False")));
+    assert!(!backup::needs_storage(&cluster(restored, "True")));
+    assert!(!backup::needs_storage(&cluster(json!({}), "False")));
+}
+
+#[test]
+fn an_unreadable_answer_never_reaches_the_logs() {
+    let error: SdkError<AssumeRoleError, &str> =
+        SdkError::response_error("SecretAccessKey", "SecretAccessKey");
+    assert!(!storage::describe(&error).contains("SecretAccessKey"));
 }

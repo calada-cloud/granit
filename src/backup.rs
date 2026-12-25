@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::join_all;
 use k8s_openapi::{apimachinery::pkg::apis::meta::v1::Time, jiff::Timestamp};
@@ -10,12 +10,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    cluster::{self, MANAGED_BY, MANAGER},
+    cluster::{self, MANAGED_BY, MANAGER, Observed},
     contract::Postgres,
     storage::{ACCESS_KEY_ID, Location, REGION, SECRET, SECRET_ACCESS_KEY, SESSION_TOKEN, Storage},
 };
 
 pub const ARCHIVE: &str = "calada.cloud/backup-archive";
+pub const CREDENTIALS: &str = "calada.cloud/backup-credentials";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum State {
@@ -33,7 +34,7 @@ pub enum Access {
     Disabled,
     NotConfigured,
     Unavailable,
-    Open,
+    Open(i64),
 }
 
 impl Access {
@@ -75,6 +76,18 @@ pub fn archive_of(postgres: &Postgres, existing: Option<&DynamicObject>, now: Ti
     existing
         .and_then(|cluster| cluster.annotations().get(ARCHIVE).cloned())
         .unwrap_or_else(|| format!("{}-{}", postgres.name_any(), now.as_second()))
+}
+
+pub fn credentials(access: Access, existing: Option<&DynamicObject>) -> Option<String> {
+    match access {
+        Access::Open(issued_at) => Some(issued_at.to_string()),
+        _ => existing?.annotations().get(CREDENTIALS).cloned(),
+    }
+}
+
+pub fn needs_storage(cluster: &DynamicObject) -> bool {
+    let reads_a_backup = cluster.data.pointer("/spec/externalClusters").is_some();
+    is_archived(cluster) || (reads_a_backup && !Observed::read(cluster).is_ready())
 }
 
 pub fn store(location: &Location, namespace: &str, archive: &str) -> Value {
@@ -193,10 +206,9 @@ impl Backups {
             return Access::NotConfigured;
         };
         let namespace = postgres.namespace().unwrap_or_default();
-        if storage.open(&namespace).await {
-            Access::Open
-        } else {
-            Access::Unavailable
+        match storage.open(&namespace).await {
+            Some(issued_at) => Access::Open(issued_at),
+            None => Access::Unavailable,
         }
     }
 
@@ -217,9 +229,10 @@ impl Backups {
             return Ok(());
         }
         if let Some(storage) = &self.storage
-            && (access == Access::Open || archived.is_some())
+            && (matches!(access, Access::Open(_)) || archived.is_some())
         {
             attach(desired, postgres, &storage.location, &archive);
+            desired["metadata"]["annotations"][CREDENTIALS] = json!(credentials(access, existing));
         }
         Ok(())
     }
@@ -230,7 +243,7 @@ impl Backups {
         cluster: &DynamicObject,
         access: Access,
     ) -> kube::Result<Option<String>> {
-        if access != Access::Open {
+        if !matches!(access, Access::Open(_)) {
             return Ok(None);
         }
         match self.apply_schedule(postgres, cluster, access).await {
@@ -289,12 +302,39 @@ impl Backups {
         let clusters = Api::<DynamicObject>::all_with(self.client.clone(), &cluster::resource());
         let managed = ListParams::default().labels(&format!("{MANAGED_BY}={MANAGER}"));
         let clusters = clusters.list(&managed).await?;
-        let projects: BTreeSet<String> = clusters
-            .iter()
-            .filter(|cluster| is_archived(cluster))
-            .filter_map(ResourceExt::namespace)
-            .collect();
-        join_all(projects.iter().map(|project| storage.open(project))).await;
+        let clusters: Vec<_> = clusters.items.into_iter().filter(needs_storage).collect();
+        let projects: BTreeSet<_> = clusters.iter().filter_map(ResourceExt::namespace).collect();
+        let renewals = projects.iter().map(|project| async {
+            let issued_at = storage.open(project).await?.to_string();
+            Some((project.as_str(), issued_at))
+        });
+        let renewed: BTreeMap<_, _> = join_all(renewals).await.into_iter().flatten().collect();
+        for cluster in &clusters {
+            let namespace = cluster.namespace().unwrap_or_default();
+            let Some(issued_at) = renewed.get(namespace.as_str()) else {
+                continue;
+            };
+            if cluster.annotations().get(CREDENTIALS) != Some(issued_at) {
+                self.announce(cluster, &namespace, issued_at).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn announce(
+        &self,
+        cluster: &DynamicObject,
+        namespace: &str,
+        issued_at: &str,
+    ) -> kube::Result<()> {
+        let patch = json!({ "metadata": { "annotations": { CREDENTIALS: issued_at } } });
+        Api::<DynamicObject>::namespaced_with(self.client.clone(), namespace, &cluster::resource())
+            .patch(
+                &cluster.name_any(),
+                &PatchParams::default(),
+                &Patch::Merge(patch),
+            )
+            .await?;
         Ok(())
     }
 }

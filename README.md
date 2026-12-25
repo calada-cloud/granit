@@ -90,7 +90,7 @@ kubectl -n granit rollout restart deploy/granit
 | `BACKUP_STS_ENDPOINT` | `BACKUP_ENDPOINT` |
 | `BACKUP_SESSION_SECONDS` | `43200`, 12 hours. On AWS, the role must allow it. |
 
-**Who can read what.** The credentials of the bucket stay in the `granit` namespace. Each project gets temporary credentials in the `granit-backup` secret, which only open the folder `<bucket>/<namespace>/`. granit renews them halfway through their life. A project can see the names of the objects of other projects, never their content: Barman has to check that the bucket exists, and S3 gives both with the same right.
+**Who can read what.** The credentials of the bucket stay in the `granit` namespace. Each project gets temporary credentials in the `granit-backup` secret, which only open the folder `<bucket>/<namespace>/`. granit renews them halfway through their life, and changes an annotation of each cluster so that PostgreSQL reads the new ones. A project can see the names of the objects of other projects, never their content: Barman has to check that the bucket exists, and S3 gives both with the same right.
 
 If granit stays stopped for more than 6 hours, the credentials can expire. Backups then fail until it runs again.
 

@@ -162,13 +162,15 @@ cargo test
 
 ### Updating the contract
 
-`contract/postgres.yaml` is never edited here. To copy the current version of the `contracts` repository:
+The files in `contract/` are never edited here. To copy the current version of the `contracts` repository:
 
 ```sh
-curl -sSfL https://raw.githubusercontent.com/calada-cloud/contracts/main/crds/postgres.yaml -o contract/postgres.yaml
+for copy in contract/*.yaml; do
+  curl -sSfL "https://raw.githubusercontent.com/calada-cloud/contracts/main/crds/${copy##*/}" -o "$copy"
+done
 ```
 
-The `contract` workflow compares the two files every morning and fails when they differ. It does not run on pull requests. To run it now: `gh workflow run contract.yaml`.
+The `contract` workflow compares the files every morning and fails when one differs. It does not run on pull requests. To run it now: `gh workflow run contract.yaml`.
 
 ## Roadmap
 

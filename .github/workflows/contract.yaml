@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  CONTRACT: https://raw.githubusercontent.com/calada-cloud/contracts/main/crds/postgres.yaml
+  CONTRACT: https://raw.githubusercontent.com/calada-cloud/contracts/main/crds
 jobs:
   copy:
     runs-on: ubuntu-24.04
@@ -17,5 +17,10 @@ jobs:
           ref: main
           persist-credentials: false
       - run: |
-          curl -sSfL --retry 3 "$CONTRACT" -o "$RUNNER_TEMP/postgres.yaml"
-          diff -u contract/postgres.yaml "$RUNNER_TEMP/postgres.yaml"
+          stale=0
+          for copy in contract/*.yaml; do
+            current="$RUNNER_TEMP/${copy##*/}"
+            curl -sSfL --retry 3 "$CONTRACT/${copy##*/}" -o "$current"
+            diff -u "$copy" "$current" || stale=1
+          done
+          exit "$stale"

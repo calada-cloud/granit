@@ -13,6 +13,7 @@ use crate::{
     backup::Report,
     contract::Postgres,
     deletion::{self, HIBERNATION},
+    identity::Granted,
     restore::{self, RESTORED_FROM},
 };
 
@@ -186,6 +187,8 @@ pub struct Observed {
     pub outdated: bool,
     #[serde(skip)]
     pub backups: Report,
+    #[serde(skip)]
+    pub access: Granted,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

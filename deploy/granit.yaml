@@ -38,6 +38,9 @@ rules:
   - apiGroups: [postgresql.cnpg.io]
     resources: [scheduledbackups]
     verbs: [create, patch]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [databases]
+    verbs: [create, patch]
   - apiGroups: [""]
     resources: [secrets]
     resourceNames: [granit-backup]
@@ -91,6 +94,9 @@ spec:
                 optional: true
             - secretRef:
                 name: backup-storage
+                optional: true
+            - configMapRef:
+                name: identity
                 optional: true
           resources:
             requests: { cpu: 10m, memory: 32Mi }

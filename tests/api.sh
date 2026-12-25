@@ -64,6 +64,7 @@ until_is "the database is ready" "True Running" get postgres boutique-db -o "$(c
 until_is "the endpoint is published" "boutique-db-rw.$ns.svc:5432" get postgres boutique-db -o 'jsonpath={.status.endpoint.host}:{.status.endpoint.port}'
 until_is "without a measure, no usage is reported" "" get postgres boutique-db -o 'jsonpath={.status.usage}'
 until_is "missing backups are reported" "False NotConfigured" get postgres boutique-db -o "$(condition BackedUp)"
+until_is "and so is a missing identity provider" "False NotConfigured" get postgres boutique-db -o "$(condition AccessGranted)"
 
 uid=$(kubectl -n $ns get cluster boutique-db -o 'jsonpath={.metadata.uid}')
 apply 's/50Gi/80Gi/; s/4Gi/8Gi/'

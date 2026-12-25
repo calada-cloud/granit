@@ -2,7 +2,11 @@
 
 use std::sync::Arc;
 
-use futures::{StreamExt, future::join};
+use futures::{
+    StreamExt,
+    channel::mpsc,
+    future::{join, try_join},
+};
 use k8s_openapi::jiff::Timestamp;
 use kube::{
     Api, Client, ResourceExt,
@@ -23,6 +27,9 @@ use crate::{
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal},
     contract::{DeletedService, Postgres, PostgresStatus},
     deletion::{self, Deletions},
+    exporter::Exporter,
+    identity::{Granted, Identity},
+    realm::Realm,
     status,
     storage::Storage,
     usage::{Measure, Meter},
@@ -33,6 +40,7 @@ pub struct Operator {
     meter: Meter,
     backups: Backups,
     deletions: Deletions,
+    identity: Identity,
 }
 
 pub async fn run(client: Client) -> anyhow::Result<()> {
@@ -40,17 +48,25 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
     if storage.is_none() {
         warn!("no backup storage: databases are not backed up");
     }
+    let realm = Realm::from_env()?;
+    if realm.is_none() {
+        warn!("no identity provider: databases are opened with a password");
+    }
+    let exporter = Exporter::new();
     let databases = Api::<Postgres>::all(client.clone());
     let clusters = Api::<DynamicObject>::all_with(client.clone(), &cluster::resource());
     let managed = watcher::Config::default().labels(&format!("{MANAGED_BY}={MANAGER}"));
 
     let operator = Arc::new(Operator {
-        meter: Meter::new(client.clone(), RESYNC),
+        meter: Meter::new(client.clone(), exporter.clone(), RESYNC),
         backups: Backups::new(client.clone(), storage),
         deletions: Deletions::new(client.clone()),
+        identity: Identity::new(client.clone(), realm, exporter),
         client,
     });
     let backups = Api::<DynamicObject>::all_with(operator.client.clone(), &backup::resource());
+
+    let (keys_changed, new_keys) = mpsc::unbounded();
 
     info!("granit is watching");
     let services = Api::<DeletedService>::all(operator.client.clone());
@@ -79,6 +95,7 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
             let name = deletion::source_of(&service)?;
             Some(ObjectRef::<Postgres>::new(name).within(&namespace))
         })
+        .reconcile_all_on(new_keys)
         .shutdown_on_signal()
         .run(reconcile, on_error, Arc::clone(&operator))
         .for_each(report);
@@ -94,7 +111,7 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
         .for_each(report);
     tokio::select! {
         _ = join(controller, deletions) => {}
-        () = keep_backups_open(&operator.backups) => {}
+        _ = join(keep_backups_open(&operator.backups), operator.identity.follow_keys(keys_changed)) => {}
     }
     Ok(())
 }
@@ -156,6 +173,18 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
         _ => operator.backups.open(&postgres).await,
     };
     let is_restoring = to_restore.is_some();
+    let mut access_refused = None;
+    let existing = match existing {
+        Some(cluster)
+            if desired != Err(Refusal::NameTakenByDeleted)
+                && cluster::check_owner(&postgres, &cluster).is_ok() =>
+        {
+            let (cluster, refused) = operator.identity.apply(&postgres, cluster).await?;
+            access_refused = refused;
+            Some(cluster)
+        }
+        existing => existing,
+    };
     let mut schedule_refused = None;
     let (current, refusal) = match desired {
         Ok(mut desired) => {
@@ -163,6 +192,9 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
                 .backups
                 .prepare(&postgres, existing.as_ref(), access, &mut desired)
                 .await?;
+            if existing.is_none() {
+                operator.identity.prepare(&postgres, &mut desired);
+            }
             // Forced only on a cluster already known to be ours.
             let mut params = PatchParams::apply(MANAGER);
             params.force = existing.is_some();
@@ -175,6 +207,11 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
                         .backups
                         .schedule(&postgres, &applied, access)
                         .await?;
+                    let applied = if existing.is_none() {
+                        operator.identity.apply(&postgres, applied).await?.0
+                    } else {
+                        applied
+                    };
                     (Some(applied), None)
                 }
                 Err(kube::Error::Api(error)) if matches!(error.code, 400 | 403 | 422) => (
@@ -192,9 +229,15 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     let observed = match &current {
         Some(cluster) => {
             let backups = operator.backups.report(cluster, access, schedule_refused);
+            let observed = Observed::read(cluster);
+            let access = operator
+                .identity
+                .report(&postgres, cluster, &observed, access_refused);
+            let (backups, access) = try_join(backups, access).await?;
             Some(Observed {
-                backups: backups.await?,
-                ..Observed::read(cluster)
+                backups,
+                access,
+                ..observed
             })
         }
         None => None,
@@ -241,6 +284,9 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     }
     if access == Access::Unavailable || is_restoring {
         next = next.min(STORAGE_RETRY);
+    }
+    if observed.is_some_and(|observed| observed.access == Granted::Waiting) {
+        next = next.min(RETRY);
     }
     Ok(Action::requeue(next))
 }

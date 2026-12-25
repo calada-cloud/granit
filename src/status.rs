@@ -10,6 +10,7 @@ use crate::{
     backup::State,
     cluster::{Observed, Refusal},
     contract::{Endpoint, Postgres, PostgresStatus},
+    identity::Granted,
 };
 
 /// The status of `postgres`, once granit has acted or refused to.
@@ -48,7 +49,6 @@ pub fn build(
         }
     }
 
-    // Said out loud, so that nobody relies on what does not exist yet.
     if let Some(observed) = observed
         && postgres.spec.backup.enabled
     {
@@ -56,9 +56,12 @@ pub fn build(
         let succeeded = observed.backups.state == State::Succeeded;
         set("BackedUp", succeeded, reason, message);
     }
-    if observed.is_some() && !postgres.spec.access.is_empty() {
-        let message = "access rules are not available yet: they have no effect";
-        set("AccessGranted", false, "NotImplemented", message.into());
+    if let Some(observed) = observed
+        && !postgres.spec.access.is_empty()
+    {
+        let (reason, message) = access_granted(&observed.access);
+        let in_force = observed.access == Granted::InForce;
+        set("AccessGranted", in_force, reason, message);
     }
 
     if observed.is_some_and(|observed| observed.outdated) {
@@ -105,6 +108,42 @@ fn backed_up(state: &State) -> (&'static str, String) {
         State::Failed(error) => (
             "Failed",
             format!("the last backup failed, the logs of the database say why. {error}"),
+        ),
+    }
+}
+
+fn access_granted(access: &Granted) -> (&'static str, String) {
+    match access {
+        Granted::NotConfigured => (
+            "NotConfigured",
+            "granit does not know the identity provider: these accesses have no effect".into(),
+        ),
+        Granted::VersionNotSupported => (
+            "VersionNotSupported",
+            "access by identity needs PostgreSQL 18: these accesses have no effect".into(),
+        ),
+        Granted::IssuerUnavailable => (
+            "IssuerUnavailable",
+            "granit has not been able to read the keys of the identity provider yet".into(),
+        ),
+        Granted::Unknown(names) => (
+            "UnknownIdentity",
+            format!(
+                "these names cannot be an identity: {}. The others are in force",
+                names.join(", ")
+            ),
+        ),
+        Granted::Refused(error) => (
+            "RefusedByEngine",
+            format!("CloudNativePG refused the permissions: {error}"),
+        ),
+        Granted::Waiting => (
+            "Waiting",
+            "the database has not loaded the last access list yet".into(),
+        ),
+        Granted::InForce => (
+            "InForce",
+            "every copy of the database applies this access list".into(),
         ),
     }
 }

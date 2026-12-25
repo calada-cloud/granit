@@ -160,6 +160,16 @@ cargo test
 
 `./tests/api.sh` runs granit against the Kubernetes API without starting a database. It needs kubectl, Python 3 and a throwaway cluster that has the CloudNativePG CRDs but neither its operator nor granit running.
 
+### Updating the contract
+
+`contract/postgres.yaml` is never edited here. To copy the current version of the `contracts` repository:
+
+```sh
+curl -sSfL https://raw.githubusercontent.com/calada-cloud/contracts/main/crds/postgres.yaml -o contract/postgres.yaml
+```
+
+The `contract` workflow compares the two files every morning and fails when they differ. It does not run on pull requests. To run it now: `gh workflow run contract.yaml`.
+
 ## Roadmap
 
 The first version is ready when:

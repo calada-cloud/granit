@@ -64,7 +64,7 @@ The image is `ghcr.io/calada-cloud/granit`, for `linux/amd64` and `linux/arm64`.
 ```sh
 ref=<commit SHA>
 source=https://raw.githubusercontent.com/calada-cloud/granit/$ref
-kubectl apply -f "$source/contract/postgres.yaml"
+kubectl apply -f "$source/contract/postgres.yaml" -f "$source/contract/deleted-service.yaml"
 curl -sSfL "$source/deploy/granit.yaml" | sed "s|granit:dev|ghcr.io/calada-cloud/granit:$ref|" | kubectl apply -f -
 ```
 

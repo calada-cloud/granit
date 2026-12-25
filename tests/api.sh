@@ -100,6 +100,6 @@ until_is "someone else's cluster is refused" "False NameTaken" get postgres thei
 until_is "and left untouched" "2 1Gi" get cluster theirs -o 'jsonpath={.spec.instances} {.spec.storage.size}'
 
 apply $'s/name: boutique-db/name: copy/; s/^spec:/&\\\n  restoreFrom: { name: boutique-db }/'
-until_is "a restore is refused" "False RestoreNotSupported" get postgres copy -o "$(condition Ready)"
+until_is "a restore without a backup storage is refused" "False RestoreStorageUnavailable" get postgres copy -o "$(condition Ready)"
 until_is "and creates nothing" "" get cluster copy --ignore-not-found -o name
 echo "All checks passed."

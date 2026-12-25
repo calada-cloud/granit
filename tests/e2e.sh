@@ -37,7 +37,7 @@ kubectl -n boutique run client --image "$postgres" --env "PGPASSWORD=$password" 
 kubectl -n boutique wait --for condition=Ready --timeout 60s pod/client
 expect() {
   local answer
-  answer=$(kubectl -n boutique exec client -- bash -c \
+  answer=$(kubectl -n boutique exec client -- env "PGPASSWORD=$password" bash -c \
     'for _ in {1..20}; do pg_isready -q -t 1 -h "$0" && break; sleep 0.5; done; psql -h "$0" -U app -d app -Atc "$1"' "$host" "$3") || true
   [[ $answer == *"$2"* ]] || { echo "FAIL $1: $answer"; exit 1; }
   echo "ok   $1"
@@ -81,6 +81,42 @@ sed 's/cpu: "2"/cpu: 250m/; s/4Gi/768Mi/; s/50Gi/1Gi/' examples/postgres.yaml | 
 kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-db
 expect "the row survives deleting and recreating the Postgres" "found granite" "$row"
 same "in the same cluster" "$uid" "$(cluster)"
+
+kubectl create -f - <<'Y'
+apiVersion: postgresql.cnpg.io/v1
+kind: Backup
+metadata: { name: with-the-row, namespace: boutique }
+spec: { cluster: { name: boutique-db } }
+Y
+kubectl -n boutique wait --for 'jsonpath={.status.phase}=completed' --timeout 180s backup/with-the-row
+expect "a second row is written after the backup" "INSERT 0 1" "insert into orders values (2, 'later')"
+source_pod() { kubectl -n boutique get pod boutique-db-1 -o 'jsonpath={.metadata.uid} {.status.containerStatuses[0].restartCount}'; }
+before=$(source_pod)
+copy() { # copy <name> <restoreFrom>
+  sed "s/name: boutique-db/name: $1/; s/cpu: \"2\"/cpu: 250m/; s/4Gi/512Mi/; s/50Gi/1Gi/; s/^spec:/&\\n  restoreFrom: { $2 }/" examples/postgres.yaml | kubectl apply -f -
+}
+copy boutique-db-copy "name: boutique-db"
+copy too-early 'name: boutique-db, at: "2026-01-01T00:00:00Z"'
+kubectl -n boutique wait --for 'jsonpath={.status.conditions[?(@.type=="Accepted")].reason}=NoBackupToRestore' --timeout 30s postgres/too-early
+same "a restore from before the first backup creates nothing" "" "$(kubectl -n boutique get cluster too-early --ignore-not-found -o name)"
+kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-db-copy
+source_host=$host source_password=$password
+host=$(kubectl -n boutique get postgres boutique-db-copy -o 'jsonpath={.status.endpoint.host}')
+for _ in {1..20}; do
+  answer=$(kubectl -n boutique exec client -- env PGCONNECT_TIMEOUT=2 "PGPASSWORD=$password" psql -h "$host" -U app -d app -Atc "select 'opened'" 2>&1) || true
+  [[ $answer == *opened* || $answer == *"password authentication failed"* ]] && break
+  sleep 0.5
+done
+[[ $answer == *"password authentication failed"* ]] || { echo "FAIL the password of the source does not open the copy: $answer"; exit 1; }
+echo "ok   the password of the source does not open the copy"
+password=$(kubectl -n boutique get secret boutique-db-copy-app -o 'jsonpath={.data.password}' | base64 -d)
+expect "the copy has the row of the backup, and only that one" "1 granite" "select count(*) || ' ' || min(name) from orders"
+expect "a row is written to the copy" "INSERT 0 1" "insert into orders values (3, 'copy')"
+host=$source_host password=$source_password
+expect "it does not appear in the source" "0 left" "select count(*) || ' left' from orders where id = 3"
+same "the source was not restarted" "$before" "$(source_pod)"
+kubectl -n boutique wait --for condition=BackedUp --timeout 300s postgres/boutique-db-copy
+echo "ok   the copy has its own backups"
 
 usage() { kubectl -n boutique get postgres boutique-db -o "jsonpath={.status.usage.$1}"; }
 kubectl -n boutique wait --for 'jsonpath={.status.usage.memory}' --timeout 420s postgres/boutique-db

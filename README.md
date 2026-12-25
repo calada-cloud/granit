@@ -13,6 +13,7 @@ granit is a Kubernetes operator written in Rust with [kube-rs](https://kube.rs).
 | Create a PostgreSQL 17 or 18 database | Available |
 | Change CPU, memory, storage or the number of copies | Available |
 | Keep the data when the `Postgres` resource is deleted | Available |
+| Report the CPU, memory and storage really used | Available |
 | Nightly backups | Planned |
 | Restore into a new database, without touching the original | Planned |
 | Recover a deleted database for 7 days, then erase it | Planned |
@@ -65,6 +66,18 @@ k3d cluster delete granit
 | `AccessGranted` | `False` until access rules take effect. Present when `spec.access` is not empty. |
 
 granit refuses restores and major version upgrades for now, and reports it in `Accepted`.
+
+## Usage
+
+`status.usage` is what the database really uses, added up over all its copies. granit measures it every 5 minutes at most, while the database is running.
+
+| Field | Where it comes from |
+|---|---|
+| `cpu`, `memory` | The metrics API of Kubernetes (`metrics.k8s.io`), served by metrics-server. |
+| `storage` | The CloudNativePG exporter of each copy, on port 9187: the size of the databases plus the write-ahead log. Logs and temporary files are not counted. |
+| `measuredAt` | The time of the oldest measure in the total. |
+
+The first measure waits up to 90 seconds for all the values. After that, a value that could not be measured for every copy is left out. When nothing can be measured, the last usage stays, with its date. A network policy that isolates the databases must let granit reach port 9187.
 
 ## Deleting a database
 

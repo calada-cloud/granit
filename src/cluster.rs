@@ -1,5 +1,7 @@
 //! From a `Postgres` to the CloudNativePG `Cluster` that runs it.
 
+use std::collections::BTreeMap;
+
 use kube::{
     ResourceExt,
     api::{ApiResource, DynamicObject, GroupVersionKind},
@@ -12,6 +14,7 @@ use crate::contract::Postgres;
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const MANAGER: &str = "granit";
 pub const VERSION: &str = "calada.cloud/postgres-version";
+pub const CLUSTER: &str = "cnpg.io/cluster";
 
 /// Exact images, so that two installations of the same granit run the same
 /// PostgreSQL. They come from the CloudNativePG catalog (standard, trixie).
@@ -119,9 +122,16 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
 pub struct Observed {
     pub phase: Option<String>,
     pub ready_instances: Option<i32>,
+    pub instance_names: Vec<String>,
+    pub instances_reported_state: BTreeMap<String, ReportedInstance>,
     pub conditions: Vec<ObservedCondition>,
     #[serde(skip)]
     pub outdated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ReportedInstance {
+    pub ip: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

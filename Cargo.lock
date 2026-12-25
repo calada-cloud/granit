@@ -518,6 +518,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "http-body-util",
+ "hyper-util",
  "k8s-openapi",
  "kube",
  "serde",

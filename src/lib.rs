@@ -4,3 +4,4 @@ pub mod cluster;
 pub mod contract;
 pub mod controller;
 pub mod status;
+pub mod usage;

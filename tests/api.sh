@@ -31,6 +31,8 @@ kubectl apply -f contract/ >/dev/null
 kubectl wait --for condition=Established --timeout 60s crd postgreses.calada.cloud >/dev/null
 kubectl create namespace $ns >/dev/null
 cargo build --quiet
+# granit has to work without a source of metrics.
+kubectl -n kube-system scale deploy/metrics-server --replicas 0 >/dev/null 2>&1 || true
 # Everything but the Deployment: granit runs from this script.
 python3 -c 'import sys; print("---".join(d for d in sys.stdin.read().split("\n---\n") if "kind: Deployment" not in d).replace("---", "\n---\n"))' <deploy/granit.yaml | kubectl apply -f - >/dev/null
 # granit runs here with the rights it has once deployed, not with yours.
@@ -48,6 +50,7 @@ until_is "the engine's progress is reported" "Setting up primary" get postgres b
 engine boutique-db "$healthy"
 until_is "the database is ready" "True Running" get postgres boutique-db -o "$(condition Ready)"
 until_is "the endpoint is published" "boutique-db-rw.$ns.svc:5432" get postgres boutique-db -o 'jsonpath={.status.endpoint.host}:{.status.endpoint.port}'
+until_is "without a measure, no usage is reported" "" get postgres boutique-db -o 'jsonpath={.status.usage}'
 until_is "missing backups are reported" "False NotImplemented" get postgres boutique-db -o "$(condition BackedUp)"
 
 uid=$(kubectl -n $ns get cluster boutique-db -o 'jsonpath={.metadata.uid}')

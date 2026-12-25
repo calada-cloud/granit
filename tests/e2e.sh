@@ -55,3 +55,8 @@ sed 's/cpu: "2"/cpu: 250m/; s/4Gi/768Mi/; s/50Gi/1Gi/' examples/postgres.yaml | 
 kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-db
 expect "the row survives deleting and recreating the Postgres" "found granite" "$row"
 same "in the same cluster" "$uid" "$(cluster)"
+
+usage() { kubectl -n boutique get postgres boutique-db -o "jsonpath={.status.usage.$1}"; }
+kubectl -n boutique wait --for 'jsonpath={.status.usage.memory}' --timeout 420s postgres/boutique-db
+kubectl -n boutique wait --for 'jsonpath={.status.usage.measuredAt}' --timeout 10s postgres/boutique-db
+echo "ok   the use is reported: $(usage cpu) CPU, $(usage memory) memory, $(usage storage) storage at $(usage measuredAt)"

@@ -59,7 +59,7 @@ kind delete cluster
 
 | Condition | Meaning |
 |---|---|
-| `Ready` | `True` when the database is running. |
+| `Ready` | `True` when the database is running with all its copies. Its `observedGeneration` is the last request CloudNativePG has handled. |
 | `Accepted` | `True` when the last request was applied. Otherwise, the message says why. |
 | `BackedUp` | `False` until backups exist. Present when backups are enabled. |
 | `AccessGranted` | `False` until access rules take effect. Present when `spec.access` is not empty. |

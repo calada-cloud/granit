@@ -19,12 +19,20 @@ fn existing(version: &str) -> DynamicObject {
 }
 
 fn observed(ready: &str) -> Observed {
+    observed_at(ready, 1, 1)
+}
+
+fn observed_at(ready: &str, generation: i64, seen: i64) -> Observed {
     let mut cluster = existing("18");
-    cluster.data = json!({ "status": {
-        "phase": "Setting up primary",
-        "readyInstances": 1,
-        "conditions": [{ "type": "Ready", "status": ready }],
-    }});
+    cluster.metadata.generation = Some(generation);
+    let status = if ready == "True" {
+        json!({ "phase": "Cluster in healthy state", "readyInstances": 1 })
+    } else {
+        json!({ "phase": "Setting up primary" })
+    };
+    cluster.data = json!({ "status": status });
+    cluster.data["status"]["conditions"] =
+        json!([{ "type": "Ready", "status": ready, "observedGeneration": seen }]);
     Observed::read(&cluster)
 }
 
@@ -86,6 +94,30 @@ fn the_status_follows_the_database() {
         running.endpoint.unwrap().host,
         "boutique-db-rw.boutique.svc"
     );
+}
+
+#[test]
+fn ready_names_the_last_request_the_engine_has_handled() {
+    let ready_for = |postgres: &Postgres, observed: &Observed| {
+        let status = status::build(postgres, Some(observed), None, Timestamp::UNIX_EPOCH);
+        assert_eq!(find(&status, "Ready"), pair("True", "Running"));
+        assert_eq!(status.observed_generation, postgres.metadata.generation);
+        let ready = status.conditions.iter().find(|c| c.type_ == "Ready");
+        (ready.unwrap().observed_generation, status)
+    };
+    let mut postgres = example();
+    postgres.metadata.generation = Some(1);
+    let (seen, status) = ready_for(&postgres, &observed_at("True", 1, 1));
+    assert_eq!(seen, Some(1));
+
+    postgres.metadata.generation = Some(2);
+    postgres.status = Some(status);
+    assert_eq!(ready_for(&postgres, &observed_at("True", 2, 1)).0, Some(1));
+    assert_eq!(ready_for(&postgres, &observed_at("True", 2, 2)).0, Some(2));
+
+    let mut again = example();
+    again.metadata.generation = Some(1);
+    assert_eq!(ready_for(&again, &observed_at("True", 3, 2)).0, Some(0));
 }
 
 #[test]

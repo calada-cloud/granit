@@ -120,27 +120,40 @@ pub struct Observed {
     pub phase: Option<String>,
     pub ready_instances: Option<i32>,
     pub conditions: Vec<ObservedCondition>,
+    #[serde(skip)]
+    pub outdated: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ObservedCondition {
     #[serde(rename = "type")]
     pub kind: String,
     pub status: String,
+    pub observed_generation: Option<i64>,
 }
 
 impl Observed {
     pub fn read(cluster: &DynamicObject) -> Self {
-        cluster
+        let mut observed: Self = cluster
             .data
             .get("status")
             .and_then(|status| serde_json::from_value(status.clone()).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        observed.outdated = observed
+            .ready()
+            .and_then(|ready| ready.observed_generation)
+            .is_some_and(|seen| Some(seen) < cluster.metadata.generation);
+        observed
     }
 
     pub fn is_ready(&self) -> bool {
+        self.ready().is_some_and(|ready| ready.status == "True")
+    }
+
+    fn ready(&self) -> Option<&ObservedCondition> {
         self.conditions
             .iter()
-            .any(|condition| condition.kind == "Ready" && condition.status == "True")
+            .find(|condition| condition.kind == "Ready")
     }
 }

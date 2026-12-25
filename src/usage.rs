@@ -26,7 +26,7 @@ use crate::{
 };
 
 const EXPORTER_PORT: u16 = 9187;
-const EXPORTER_TIMEOUT: Duration = Duration::from_secs(2);
+const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
 const EXPORTER_LIMIT: usize = 4 * 1024 * 1024;
 const NANOCORES_PER_MILLICORE: u64 = 1_000_000;
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
@@ -249,9 +249,13 @@ impl Meter {
         let resource = ApiResource::from_gvk_with_plural(&kind, "pods");
         let pods = Api::<DynamicObject>::namespaced_with(self.client.clone(), namespace, &resource);
         let copies = ListParams::default().labels(&format!("{CLUSTER}={name}"));
-        match pods.list(&copies).await {
-            Ok(pods) => pods.items.into_iter().filter_map(read_compute).collect(),
-            Err(error) => {
+        match timeout(SOURCE_TIMEOUT, pods.list(&copies)).await {
+            Ok(Ok(pods)) => pods.items.into_iter().filter_map(read_compute).collect(),
+            Err(_) => {
+                debug!(namespace, name, "the metrics API did not answer");
+                Vec::new()
+            }
+            Ok(Err(error)) => {
                 debug!(namespace, name, %error, "no pod metrics");
                 Vec::new()
             }
@@ -262,7 +266,7 @@ impl Meter {
         let copies = observed.instances_reported_state.iter();
         let disks = copies.map(|(copy, state)| async move {
             let ip = state.ip.as_deref()?.parse().ok()?;
-            let bytes = timeout(EXPORTER_TIMEOUT, self.disk(ip)).await.ok()??;
+            let bytes = timeout(SOURCE_TIMEOUT, self.disk(ip)).await.ok()??;
             Some(Disk {
                 copy: copy.clone(),
                 bytes,

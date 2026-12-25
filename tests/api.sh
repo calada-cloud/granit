@@ -31,6 +31,8 @@ kubectl apply -f contract/ >/dev/null
 kubectl wait --for condition=Established --timeout 60s crd postgreses.calada.cloud >/dev/null
 kubectl create namespace $ns >/dev/null
 cargo build --quiet
+# granit has to work without a source of metrics.
+kubectl -n kube-system scale deploy/metrics-server --replicas 0 >/dev/null 2>&1 || true
 # Everything but the Deployment: granit runs from this script.
 python3 -c 'import sys; print("---".join(d for d in sys.stdin.read().split("\n---\n") if "kind: Deployment" not in d).replace("---", "\n---\n"))' <deploy/granit.yaml | kubectl apply -f - >/dev/null
 # granit runs here with the rights it has once deployed, not with yours.

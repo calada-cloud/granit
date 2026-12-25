@@ -6,6 +6,7 @@ use crate::{
     backup::{self, Success},
     cluster::{self, Refusal, VERSION},
     contract::{Postgres, RestoreFrom},
+    deletion,
     storage::Location,
 };
 
@@ -28,7 +29,7 @@ pub fn choose(
     folder: &str,
 ) -> Result<Success, Refusal> {
     let cluster = cluster
-        .filter(|cluster| cluster::is_managed(cluster))
+        .filter(|cluster| cluster::is_managed(cluster) && !deletion::is_erasing(cluster))
         .ok_or_else(|| Refusal::RestoreSourceNotFound(source.name.clone()))?;
     let from = cluster.labels().get(VERSION).cloned().unwrap_or_default();
     if from != postgres.spec.version {

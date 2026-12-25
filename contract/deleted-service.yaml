@@ -1,0 +1,108 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: deletedservices.calada.cloud
+spec:
+  group: calada.cloud
+  scope: Namespaced
+  names:
+    kind: DeletedService
+    listKind: DeletedServiceList
+    singular: deletedservice
+    plural: deletedservices
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Kind
+          type: string
+          jsonPath: .spec.source.kind
+        - name: Service
+          type: string
+          jsonPath: .spec.source.name
+        - name: Recover
+          type: boolean
+          jsonPath: .spec.recover
+        - name: Deleted
+          type: date
+          jsonPath: .spec.deletedAt
+        - name: Erased at
+          type: string
+          jsonPath: .status.eraseAt
+      schema:
+        openAPIV3Schema:
+          type: object
+          required:
+            - spec
+          description: A deleted service whose data still exists. Written by the operator of the service.
+          x-kubernetes-validations:
+            - rule: self.metadata.name == self.spec.source.kind.lowerAscii() + '-' + self.spec.source.name
+              message: name must be the kind in lowercase, a hyphen, then the name of the service
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - deletedAt
+                - source
+              properties:
+                recover:
+                  type: boolean
+                  default: false
+                  description: Set to true to get the service back. It never goes back to false.
+                  x-kubernetes-validations:
+                    - rule: self || !oldSelf
+                      message: recover never goes back to false
+                deletedAt:
+                  type: string
+                  format: date-time
+                  description: When the service was deleted.
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: deletedAt never changes
+                source:
+                  type: object
+                  required:
+                    - kind
+                    - name
+                    - spec
+                  description: The deleted service.
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: source never changes
+                  properties:
+                    kind:
+                      type: string
+                      maxLength: 63
+                      pattern: ^[A-Z][A-Za-z0-9]*$
+                      description: Kind of the service, for example "Postgres".
+                    name:
+                      type: string
+                      minLength: 1
+                      maxLength: 253
+                      description: Name of the service.
+                    spec:
+                      type: object
+                      required:
+                        - resources
+                        - deletion
+                      not:
+                        required:
+                          - access
+                      x-kubernetes-preserve-unknown-fields: true
+                      description: The spec of the service when it was deleted, without its access.
+            status:
+              type: object
+              properties:
+                eraseAt:
+                  type: string
+                  format: date-time
+                  description: When the operator will erase the data. Absent until the operator confirms it.

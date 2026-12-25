@@ -1,14 +1,14 @@
 //! Keeps every `Postgres` in line with the cluster that runs it.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{StreamExt, future::join};
 use k8s_openapi::jiff::Timestamp;
 use kube::{
     Api, Client, ResourceExt,
     api::{DynamicObject, Patch, PatchParams},
     runtime::{
-        controller::{Action, Controller},
+        controller::{self, Action, Controller},
         reflector::ObjectRef,
         watcher,
     },
@@ -18,22 +18,21 @@ use tokio::time::interval;
 use tracing::{info, warn};
 
 use crate::{
+    RESYNC, RETRY, STORAGE_RETRY,
     backup::{self, Access, Backups},
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal},
-    contract::{Postgres, PostgresStatus},
+    contract::{DeletedService, Postgres, PostgresStatus},
+    deletion::{self, Deletions},
     status,
     storage::Storage,
     usage::{Measure, Meter},
 };
 
-const RESYNC: Duration = Duration::from_secs(300);
-const RETRY: Duration = Duration::from_secs(10);
-const STORAGE_RETRY: Duration = Duration::from_secs(60);
-
 pub struct Operator {
     client: Client,
     meter: Meter,
     backups: Backups,
+    deletions: Deletions,
 }
 
 pub async fn run(client: Client) -> anyhow::Result<()> {
@@ -48,16 +47,23 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
     let operator = Arc::new(Operator {
         meter: Meter::new(client.clone(), RESYNC),
         backups: Backups::new(client.clone(), storage),
+        deletions: Deletions::new(client.clone()),
         client,
     });
     let backups = Api::<DynamicObject>::all_with(operator.client.clone(), &backup::resource());
 
     info!("granit is watching");
-    let controller = Controller::new(databases, watcher::Config::default())
-        .watches_with(clusters, cluster::resource(), managed, |cluster| {
-            let namespace = cluster.namespace()?;
-            Some(ObjectRef::<Postgres>::new(&cluster.name_any()).within(&namespace))
-        })
+    let services = Api::<DeletedService>::all(operator.client.clone());
+    let controller = Controller::new(databases.clone(), watcher::Config::default())
+        .watches_with(
+            clusters.clone(),
+            cluster::resource(),
+            managed.clone(),
+            |cluster| {
+                let namespace = cluster.namespace()?;
+                Some(ObjectRef::<Postgres>::new(&cluster.name_any()).within(&namespace))
+            },
+        )
         .watches_with(
             backups,
             backup::resource(),
@@ -68,18 +74,41 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
                 Some(ObjectRef::<Postgres>::new(cluster).within(&namespace))
             },
         )
+        .watches(services.clone(), watcher::Config::default(), |service| {
+            let namespace = service.namespace()?;
+            let name = deletion::source_of(&service)?;
+            Some(ObjectRef::<Postgres>::new(name).within(&namespace))
+        })
         .shutdown_on_signal()
         .run(reconcile, on_error, Arc::clone(&operator))
-        .for_each(|result| async move {
-            if let Err(error) = result {
-                warn!(%error, "reconciliation failed");
-            }
-        });
+        .for_each(report);
+    let deletions = Controller::new(services, watcher::Config::default())
+        .watches_with(clusters, cluster::resource(), managed, |cluster| {
+            deleted(&cluster)
+        })
+        .watches(databases, watcher::Config::default(), |postgres| {
+            deleted(&postgres)
+        })
+        .shutdown_on_signal()
+        .run(reconcile_deleted, on_error, Arc::clone(&operator))
+        .for_each(report);
     tokio::select! {
-        () = controller => {}
+        _ = join(controller, deletions) => {}
         () = keep_backups_open(&operator.backups) => {}
     }
     Ok(())
+}
+
+fn deleted(service: &impl ResourceExt) -> Option<ObjectRef<DeletedService>> {
+    let name = deletion::name_of(&service.name_any());
+    Some(ObjectRef::new(&name).within(&service.namespace()?))
+}
+
+async fn report<T>(result: Result<T, controller::Error<kube::Error, watcher::Error>>) {
+    match result {
+        Ok(_) | Err(controller::Error::ObjectNotFound(_)) => {}
+        Err(error) => warn!(%error, "reconciliation failed"),
+    }
 }
 
 async fn keep_backups_open(backups: &Backups) {
@@ -94,8 +123,12 @@ async fn keep_backups_open(backups: &Backups) {
 
 pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube::Result<Action> {
     if postgres.metadata.deletion_timestamp.is_some() {
-        return Ok(Action::await_change());
+        return operator
+            .deletions
+            .release(&postgres, &operator.backups)
+            .await;
     }
+    operator.deletions.guard(&postgres).await?;
     let name = postgres.name_any();
     let namespace = postgres.namespace().unwrap_or_default();
     let clusters = Api::<DynamicObject>::namespaced_with(
@@ -105,7 +138,11 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     );
 
     let existing = clusters.get_opt(&name).await?;
-    let mut desired = cluster::desired(&postgres, existing.as_ref());
+    let mut desired = if operator.deletions.keeps_name_of(&postgres).await? {
+        Err(Refusal::NameTakenByDeleted)
+    } else {
+        cluster::desired(&postgres, existing.as_ref())
+    };
     let source = postgres.spec.restore_from.as_ref();
     let to_restore = source.filter(|_| existing.is_none());
     if let (Ok(cluster), Some(source)) = (&mut desired, to_restore)
@@ -208,6 +245,13 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     Ok(Action::requeue(next))
 }
 
-fn on_error(_: Arc<Postgres>, _: &kube::Error, _: Arc<Operator>) -> Action {
+async fn reconcile_deleted(
+    service: Arc<DeletedService>,
+    operator: Arc<Operator>,
+) -> kube::Result<Action> {
+    operator.deletions.follow(&service, &operator.backups).await
+}
+
+fn on_error<K>(_: Arc<K>, _: &kube::Error, _: Arc<Operator>) -> Action {
     Action::requeue(RETRY)
 }

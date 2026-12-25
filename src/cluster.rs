@@ -9,7 +9,7 @@ use kube::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::contract::Postgres;
+use crate::{backup::Report, contract::Postgres};
 
 pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 pub const MANAGER: &str = "granit";
@@ -17,15 +17,15 @@ pub const VERSION: &str = "calada.cloud/postgres-version";
 pub const CLUSTER: &str = "cnpg.io/cluster";
 
 /// Exact images, so that two installations of the same granit run the same
-/// PostgreSQL. They come from the CloudNativePG catalog (standard, trixie).
+/// PostgreSQL. They come from the CloudNativePG catalog (system, trixie).
 const IMAGES: [(&str, &str); 2] = [
     (
         "17",
-        "ghcr.io/cloudnative-pg/postgresql:17.12-202612210809-standard-trixie@sha256:dc2d793bc3dcadc6b956ebe666f0f16e56e8112feda6d3940b9f7d6f37cd7e8b",
+        "ghcr.io/cloudnative-pg/postgresql:17.12-202612210809-system-trixie@sha256:9031753b7f53a7a5196ad877cf1f11daf13139a64e49244264c8ba032afede3c",
     ),
     (
         "18",
-        "ghcr.io/cloudnative-pg/postgresql:18.7-202612210809-standard-trixie@sha256:098d55e73d851849dc7eb0cc4d7f2c93c33c57696bcccccedbde746641e21b54",
+        "ghcr.io/cloudnative-pg/postgresql:18.7-202612210809-system-trixie@sha256:c3c5892ccc22ed7767e3ba27dedfe6befe460d4b2a8aaa4b0371c1041b2dc701",
     ),
 ];
 
@@ -127,6 +127,8 @@ pub struct Observed {
     pub conditions: Vec<ObservedCondition>,
     #[serde(skip)]
     pub outdated: bool,
+    #[serde(skip)]
+    pub backups: Report,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

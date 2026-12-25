@@ -7,6 +7,7 @@ use k8s_openapi::{
 use kube::{Resource, ResourceExt};
 
 use crate::{
+    backup::State,
     cluster::{Observed, Refusal},
     contract::{Endpoint, Postgres, PostgresStatus},
 };
@@ -48,9 +49,12 @@ pub fn build(
     }
 
     // Said out loud, so that nobody relies on what does not exist yet.
-    if observed.is_some() && postgres.spec.backup.enabled {
-        let message = "backups are not available yet: this database is NOT backed up";
-        set("BackedUp", false, "NotImplemented", message.into());
+    if let Some(observed) = observed
+        && postgres.spec.backup.enabled
+    {
+        let (reason, message) = backed_up(&observed.backups.state);
+        let succeeded = observed.backups.state == State::Succeeded;
+        set("BackedUp", succeeded, reason, message);
     }
     if observed.is_some() && !postgres.spec.access.is_empty() {
         let message = "access rules are not available yet: they have no effect";
@@ -77,8 +81,41 @@ pub fn build(
         }),
         version: running.then(|| running_version(postgres, refusal)),
         ready_replicas: observed.map(|observed| observed.ready_instances.unwrap_or(0)),
+        last_backup_at: last_backup_at(postgres, observed),
         usage: None,
     }
+}
+
+fn backed_up(state: &State) -> (&'static str, String) {
+    match state {
+        State::NotConfigured => (
+            "NotConfigured",
+            "granit has no backup storage: this database is NOT backed up".into(),
+        ),
+        State::StorageUnavailable => (
+            "StorageUnavailable",
+            "granit cannot open the backup storage: new backups will fail".into(),
+        ),
+        State::Refused(error) => (
+            "ScheduleRefused",
+            format!("CloudNativePG refused the backup schedule: {error}"),
+        ),
+        State::Waiting => ("Waiting", "the first backup has not finished yet".into()),
+        State::Succeeded => ("Succeeded", "the last backup succeeded".into()),
+        State::Failed(error) => (
+            "Failed",
+            format!("the last backup failed, the logs of the database say why. {error}"),
+        ),
+    }
+}
+
+fn last_backup_at(postgres: &Postgres, observed: Option<&Observed>) -> Option<Time> {
+    let published = postgres
+        .status
+        .as_ref()
+        .and_then(|status| status.last_backup_at.as_ref());
+    let published = published.map(|time| time.0);
+    observed?.backups.last_success.max(published).map(Time)
 }
 
 fn running_version(postgres: &Postgres, refusal: Option<&Refusal>) -> String {

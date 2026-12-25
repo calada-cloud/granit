@@ -29,6 +29,9 @@ seen='jsonpath={.status.observedGeneration} {.status.conditions[?(@.type=="Ready
 
 kubectl apply -f contract/ >/dev/null
 kubectl wait --for condition=Established --timeout 60s crd postgreses.calada.cloud >/dev/null
+for kind in backups scheduledbackups; do
+  kubectl apply --server-side -f "https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v1.31.0/config/crd/bases/postgresql.cnpg.io_$kind.yaml" >/dev/null
+done
 kubectl create namespace $ns >/dev/null
 cargo build --quiet
 # granit has to work without a source of metrics.
@@ -51,7 +54,7 @@ engine boutique-db "$healthy"
 until_is "the database is ready" "True Running" get postgres boutique-db -o "$(condition Ready)"
 until_is "the endpoint is published" "boutique-db-rw.$ns.svc:5432" get postgres boutique-db -o 'jsonpath={.status.endpoint.host}:{.status.endpoint.port}'
 until_is "without a measure, no usage is reported" "" get postgres boutique-db -o 'jsonpath={.status.usage}'
-until_is "missing backups are reported" "False NotImplemented" get postgres boutique-db -o "$(condition BackedUp)"
+until_is "missing backups are reported" "False NotConfigured" get postgres boutique-db -o "$(condition BackedUp)"
 
 uid=$(kubectl -n $ns get cluster boutique-db -o 'jsonpath={.metadata.uid}')
 apply 's/50Gi/80Gi/; s/4Gi/8Gi/'

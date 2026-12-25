@@ -4,7 +4,7 @@ The PostgreSQL service of [Calada](https://github.com/calada-cloud), the open so
 
 granit is a Kubernetes operator written in Rust with [kube-rs](https://kube.rs). It turns a `Postgres` resource into a running database, using [CloudNativePG](https://cloudnative-pg.io).
 
-> **Status: early skeleton. Databases are not backed up yet: do not store important data.**
+> **Status: early skeleton.**
 
 ## Features
 
@@ -14,7 +14,7 @@ granit is a Kubernetes operator written in Rust with [kube-rs](https://kube.rs).
 | Change CPU, memory, storage or the number of copies | Available |
 | Keep the data when the `Postgres` resource is deleted | Available |
 | Report the CPU, memory and storage really used | Available |
-| Nightly backups | Planned |
+| Nightly backups | Available |
 | Restore into a new database, without touching the original | Planned |
 | Recover a deleted database for 7 days, then erase it | Planned |
 | Access by identity, without shared passwords | Planned |
@@ -62,10 +62,39 @@ k3d cluster delete granit
 |---|---|
 | `Ready` | `True` when the database is running with all its copies. Its `observedGeneration` is the last request CloudNativePG has handled. |
 | `Accepted` | `True` when the last request was applied. Otherwise, the message says why. |
-| `BackedUp` | `False` until backups exist. Present when backups are enabled. |
+| `BackedUp` | `True` when the last backup that finished succeeded. Otherwise, the message says why. Present when backups are enabled. |
 | `AccessGranted` | `False` until access rules take effect. Present when `spec.access` is not empty. |
 
 granit refuses restores and major version upgrades for now, and reports it in `Accepted`.
+
+## Backups
+
+Backups go to a bucket that granit is told about when it is installed. Without one, databases run and `BackedUp` stays `False` with the reason `NotConfigured`.
+
+The storage has to speak S3 **and** support the STS `AssumeRole` operation with a session policy. AWS S3 and RustFS do; `tests/e2e.sh` runs RustFS. The bucket has to exist.
+
+```sh
+kubectl -n granit create configmap backup-storage \
+  --from-literal BACKUP_ENDPOINT=https://s3.example.org \
+  --from-literal BACKUP_BUCKET=calada-backups
+kubectl -n granit create secret generic backup-storage \
+  --from-literal BACKUP_ACCESS_KEY_ID=... \
+  --from-literal BACKUP_SECRET_ACCESS_KEY=...
+kubectl -n granit rollout restart deploy/granit
+```
+
+| Optional setting | Default |
+|---|---|
+| `BACKUP_REGION` | `us-east-1` |
+| `BACKUP_ROLE_ARN` | A placeholder. AWS needs a real role. |
+| `BACKUP_STS_ENDPOINT` | `BACKUP_ENDPOINT` |
+| `BACKUP_SESSION_SECONDS` | `43200`, 12 hours. On AWS, the role must allow it. |
+
+**Who can read what.** The credentials of the bucket stay in the `granit` namespace. Each project gets temporary credentials in the `granit-backup` secret, which only open the folder `<bucket>/<namespace>/`. granit renews them halfway through their life, and changes an annotation of each cluster so that PostgreSQL reads the new ones. A project can see the names of the objects of other projects, never their content: Barman has to check that the bucket exists, and S3 gives both with the same right.
+
+If granit stays stopped for more than 6 hours, the credentials can expire. Backups then fail until it runs again.
+
+**Retention.** Backups older than `retentionDays` are erased after the next backup that succeeds. When backups are turned off, nothing is erased any more: the existing backups stay in the bucket until backups are turned on again, or until somebody removes them.
 
 ## Usage
 
@@ -108,7 +137,7 @@ The first version is ready when:
 
 1. Applying a `Postgres` resource gives a reachable database, and `Ready` becomes `True`.
 2. Increasing storage or memory does not recreate the database.
-3. A backup runs every night, and `status.lastBackupAt` shows it.
+3. A backup runs every night, and `status.lastBackupAt` shows it. Done.
 4. A resource with `restoreFrom` creates a usable copy and leaves the original unchanged.
 5. A deleted database can be recovered during its retention period.
 6. An end-to-end test on k3d checks all of the above.

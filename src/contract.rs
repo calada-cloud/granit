@@ -1,0 +1,92 @@
+//! The `Postgres` resource, as defined by the `contracts` repository.
+//!
+//! The CRD in `contract/postgres.yaml` is the reference. These types only read
+//! and write what granit uses today.
+
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition;
+use kube::CustomResource;
+use serde::{Deserialize, Serialize};
+
+#[derive(CustomResource, Clone, Debug, Deserialize, Serialize)]
+#[kube(
+    group = "calada.cloud",
+    version = "v1alpha1",
+    kind = "Postgres",
+    plural = "postgreses",
+    namespaced,
+    status = "PostgresStatus",
+    schema = "disabled"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct PostgresSpec {
+    pub version: String,
+    #[serde(default = "one")]
+    pub replicas: i32,
+    pub resources: Resources,
+    #[serde(default)]
+    pub backup: Backup,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_from: Option<RestoreFrom>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access: Vec<Access>,
+}
+
+fn one() -> i32 {
+    1
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Resources {
+    pub cpu: String,
+    pub memory: String,
+    pub storage: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Backup {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for Backup {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RestoreFrom {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Access {
+    pub kind: String,
+    pub name: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostgresStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<Condition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<Endpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready_replicas: Option<i32>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Endpoint {
+    pub host: String,
+    pub port: i32,
+}

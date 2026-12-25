@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: granit
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: granit
+  namespace: granit
+---
+# granit cannot delete anything, and cannot read Secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: granit
+rules:
+  - apiGroups: [calada.cloud]
+    resources: [postgreses]
+    verbs: [get, list, watch]
+  - apiGroups: [calada.cloud]
+    resources: [postgreses/status]
+    verbs: [patch]
+  - apiGroups: [postgresql.cnpg.io]
+    resources: [clusters]
+    verbs: [get, list, watch, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: granit
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: granit
+subjects:
+  - kind: ServiceAccount
+    name: granit
+    namespace: granit
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: granit
+  namespace: granit
+spec:
+  # One at a time: there is no leader election yet.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: granit
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: granit
+    spec:
+      serviceAccountName: granit
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: granit
+          image: granit:dev
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]

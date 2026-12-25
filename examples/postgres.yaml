@@ -1,0 +1,18 @@
+apiVersion: calada.cloud/v1alpha1
+kind: Postgres
+metadata:
+  name: boutique-db
+  namespace: boutique
+spec:
+  version: "18"
+  resources:
+    cpu: "2"
+    memory: 4Gi
+    storage: 50Gi
+  access:
+    - kind: Application
+      name: boutique-api
+      role: write
+    - kind: User
+      name: lea.martin@example.org
+      role: read

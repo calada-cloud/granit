@@ -1,0 +1,146 @@
+//! From a `Postgres` to the CloudNativePG `Cluster` that runs it.
+
+use kube::{
+    ResourceExt,
+    api::{ApiResource, DynamicObject, GroupVersionKind},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::contract::Postgres;
+
+pub const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
+pub const MANAGER: &str = "granit";
+pub const VERSION: &str = "calada.cloud/postgres-version";
+
+/// Exact images, so that two installations of the same granit run the same
+/// PostgreSQL. They come from the CloudNativePG catalog (standard, trixie).
+const IMAGES: [(&str, &str); 2] = [
+    (
+        "17",
+        "ghcr.io/cloudnative-pg/postgresql:17.12-202612210809-standard-trixie@sha256:dc2d793bc3dcadc6b956ebe666f0f16e56e8112feda6d3940b9f7d6f37cd7e8b",
+    ),
+    (
+        "18",
+        "ghcr.io/cloudnative-pg/postgresql:18.7-202612210809-standard-trixie@sha256:098d55e73d851849dc7eb0cc4d7f2c93c33c57696bcccccedbde746641e21b54",
+    ),
+];
+
+/// Why granit leaves a request alone instead of acting on it.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum Refusal {
+    #[error("PostgreSQL {0} is not available in this version of granit")]
+    VersionNotSupported(String),
+    #[error("restoring from {0} is not available yet, nothing was created")]
+    RestoreNotSupported(String),
+    #[error(
+        "moving from PostgreSQL {from} to {to} is not available yet, the database is unchanged"
+    )]
+    UpgradeNotSupported { from: String, to: String },
+    #[error("a CloudNativePG cluster with this name exists and does not belong to granit")]
+    NameTaken,
+    #[error("CloudNativePG refused the request: {0}")]
+    RefusedByEngine(String),
+}
+
+impl Refusal {
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::VersionNotSupported(_) => "VersionNotSupported",
+            Self::RestoreNotSupported(_) => "RestoreNotSupported",
+            Self::UpgradeNotSupported { .. } => "UpgradeNotSupported",
+            Self::NameTaken => "NameTaken",
+            Self::RefusedByEngine(_) => "RefusedByEngine",
+        }
+    }
+}
+
+pub fn resource() -> ApiResource {
+    ApiResource::from_gvk(&GroupVersionKind::gvk(
+        "postgresql.cnpg.io",
+        "v1",
+        "Cluster",
+    ))
+}
+
+/// The cluster that `postgres` asks for, given the one that exists.
+pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<Value, Refusal> {
+    let spec = &postgres.spec;
+    let image = IMAGES
+        .iter()
+        .find(|(version, _)| *version == spec.version)
+        .map(|(_, image)| *image)
+        .ok_or_else(|| Refusal::VersionNotSupported(spec.version.clone()))?;
+
+    // Checked even when a cluster exists: it could be the data of a deleted
+    // database with the same name, not the copy that was asked for.
+    if let Some(source) = &spec.restore_from {
+        return Err(Refusal::RestoreNotSupported(source.name.clone()));
+    }
+    if let Some(cluster) = existing {
+        if cluster.labels().get(MANAGED_BY).map(String::as_str) != Some(MANAGER) {
+            return Err(Refusal::NameTaken);
+        }
+        let running = cluster.labels().get(VERSION).cloned().unwrap_or_default();
+        if running != spec.version {
+            return Err(Refusal::UpgradeNotSupported {
+                from: running,
+                to: spec.version.clone(),
+            });
+        }
+    }
+
+    let reserved = json!({ "cpu": spec.resources.cpu, "memory": spec.resources.memory });
+    // No owner reference on purpose: deleting a Postgres must never delete its
+    // data. See "Deleting a database" in the README.
+    Ok(json!({
+        "apiVersion": "postgresql.cnpg.io/v1",
+        "kind": "Cluster",
+        "metadata": {
+            "name": postgres.name_any(),
+            "namespace": postgres.namespace(),
+            "labels": { MANAGED_BY: MANAGER, VERSION: spec.version },
+        },
+        "spec": {
+            "instances": spec.replicas,
+            "imageName": image,
+            "storage": { "size": spec.resources.storage },
+            "resources": { "requests": reserved, "limits": reserved },
+            // With a single copy, a disruption budget would block every node drain.
+            "enablePDB": spec.replicas > 1,
+            "enableSuperuserAccess": false,
+        },
+    }))
+}
+
+/// The part of a cluster's status that granit reads.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Observed {
+    pub phase: Option<String>,
+    pub ready_instances: Option<i32>,
+    pub conditions: Vec<ObservedCondition>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ObservedCondition {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub status: String,
+}
+
+impl Observed {
+    pub fn read(cluster: &DynamicObject) -> Self {
+        cluster
+            .data
+            .get("status")
+            .and_then(|status| serde_json::from_value(status.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|condition| condition.kind == "Ready" && condition.status == "True")
+    }
+}

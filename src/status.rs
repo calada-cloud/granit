@@ -1,0 +1,106 @@
+//! What granit reports back on a `Postgres`.
+
+use k8s_openapi::{
+    apimachinery::pkg::apis::meta::v1::{Condition, Time},
+    jiff::Timestamp,
+};
+use kube::{Resource, ResourceExt};
+
+use crate::{
+    cluster::{Observed, Refusal},
+    contract::{Endpoint, Postgres, PostgresStatus},
+};
+
+/// The status of `postgres`, once granit has acted or refused to.
+///
+/// `observed` is the cluster behind the database, when granit manages one.
+pub fn build(
+    postgres: &Postgres,
+    observed: Option<&Observed>,
+    refusal: Option<&Refusal>,
+    now: Timestamp,
+) -> PostgresStatus {
+    let running = observed.is_some_and(Observed::is_ready);
+    let mut conditions = Vec::new();
+    let mut set = |kind: &str, status: bool, reason: &str, message: String| {
+        conditions.push(condition(postgres, kind, status, reason, message, now));
+    };
+
+    // Ready is about the database, Accepted about the last request: a refused
+    // change does not make a running database unreachable.
+    match refusal {
+        None => set(
+            "Accepted",
+            true,
+            "Applied",
+            "the request was applied".into(),
+        ),
+        Some(refusal) => set("Accepted", false, refusal.reason(), refusal.to_string()),
+    }
+    match (observed, refusal) {
+        (Some(_), _) if running => set("Ready", true, "Running", "the database is running".into()),
+        (None, Some(refusal)) => set("Ready", false, refusal.reason(), refusal.to_string()),
+        (observed, _) => {
+            let phase = observed.and_then(|observed| observed.phase.clone());
+            let message = phase.unwrap_or_else(|| "waiting for the database to start".into());
+            set("Ready", false, "Starting", message);
+        }
+    }
+
+    // Said out loud, so that nobody relies on what does not exist yet.
+    if observed.is_some() && postgres.spec.backup.enabled {
+        let message = "backups are not available yet: this database is NOT backed up";
+        set("BackedUp", false, "NotImplemented", message.into());
+    }
+    if observed.is_some() && !postgres.spec.access.is_empty() {
+        let message = "access rules are not available yet: they have no effect";
+        set("AccessGranted", false, "NotImplemented", message.into());
+    }
+
+    PostgresStatus {
+        observed_generation: postgres.meta().generation,
+        conditions,
+        endpoint: observed.map(|_| Endpoint {
+            host: format!(
+                "{}-rw.{}.svc",
+                postgres.name_any(),
+                postgres.namespace().unwrap_or_default()
+            ),
+            port: 5432,
+        }),
+        version: running.then(|| running_version(postgres, refusal)),
+        ready_replicas: observed.map(|observed| observed.ready_instances.unwrap_or(0)),
+    }
+}
+
+fn running_version(postgres: &Postgres, refusal: Option<&Refusal>) -> String {
+    match refusal {
+        Some(Refusal::UpgradeNotSupported { from, .. }) => from.clone(),
+        _ => postgres.spec.version.clone(),
+    }
+}
+
+fn condition(
+    postgres: &Postgres,
+    kind: &str,
+    status: bool,
+    reason: &str,
+    message: String,
+    now: Timestamp,
+) -> Condition {
+    let status = if status { "True" } else { "False" };
+    let since = postgres
+        .status
+        .iter()
+        .flat_map(|previous| &previous.conditions)
+        .find(|previous| previous.type_ == kind && previous.status == status)
+        .map(|previous| previous.last_transition_time.clone());
+    Condition {
+        type_: kind.into(),
+        status: status.into(),
+        reason: reason.into(),
+        message,
+        observed_generation: postgres.meta().generation,
+        last_transition_time: since.unwrap_or(Time(now)),
+    }
+}

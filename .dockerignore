@@ -1,0 +1,21 @@
+# docker
+.dockerignore
+Dockerfile
+
+# git
+/.git
+.gitignore
+
+# github
+/.github
+
+# project
+/contract
+/deploy
+/examples
+/tests
+*.md
+LICENSE
+
+# rust
+target

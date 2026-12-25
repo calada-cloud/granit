@@ -21,7 +21,10 @@ use crate::{
 };
 
 const MODULE: &str = "granit_oauth";
-const MODULES: [(&str, &str); 1] = [("18", "granit-oauth:dev")];
+const MODULES: [(&str, &str); 1] = [(
+    "18",
+    "ghcr.io/calada-cloud/granit-oauth:6d3793e42dd14bca53218b5b3e4dccab8937139e@sha256:18dde0258f09d23eb5076562c9f68da1158c8a8515a6867a019e77cb4c243956",
+)];
 const FIELDS: &str = "granit-identity";
 const NO_KEYS: &str = r#"{"keys":[]}"#;
 const DATABASE: &str = "app";

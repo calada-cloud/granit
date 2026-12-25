@@ -1,16 +1,10 @@
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use futures::future::join_all;
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper_util::{
-    client::legacy::{Client as HttpClient, connect::HttpConnector},
-    rt::TokioExecutor,
-};
 use k8s_openapi::{apimachinery::pkg::apis::meta::v1::Time, jiff::Timestamp};
 use kube::{
     Api, Client,
@@ -23,11 +17,10 @@ use tracing::debug;
 use crate::{
     cluster::{CLUSTER, Observed},
     contract::Usage,
+    exporter::Exporter,
 };
 
-const EXPORTER_PORT: u16 = 9187;
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
-const EXPORTER_LIMIT: usize = 4 * 1024 * 1024;
 const NANOCORES_PER_MILLICORE: u64 = 1_000_000;
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
 const WARM_UP: Duration = Duration::from_secs(90);
@@ -183,17 +176,17 @@ pub enum Measure {
 
 pub struct Meter {
     client: Client,
-    http: HttpClient<HttpConnector, Empty<&'static [u8]>>,
+    exporter: Exporter,
     interval: Duration,
     measured: Mutex<HashMap<String, Instant>>,
     warming_up: Mutex<HashMap<String, Instant>>,
 }
 
 impl Meter {
-    pub fn new(client: Client, interval: Duration) -> Self {
+    pub fn new(client: Client, exporter: Exporter, interval: Duration) -> Self {
         Self {
             client,
-            http: HttpClient::builder(TokioExecutor::new()).build_http(),
+            exporter,
             interval,
             measured: Mutex::default(),
             warming_up: Mutex::default(),
@@ -265,8 +258,8 @@ impl Meter {
     async fn disks(&self, observed: &Observed) -> Vec<Disk> {
         let copies = observed.instances_reported_state.iter();
         let disks = copies.map(|(copy, state)| async move {
-            let ip = state.ip.as_deref()?.parse().ok()?;
-            let bytes = timeout(SOURCE_TIMEOUT, self.disk(ip)).await.ok()??;
+            let metrics = self.exporter.read(state.ip.as_deref()?).await?;
+            let bytes = read_disk(&metrics)?;
             Some(Disk {
                 copy: copy.clone(),
                 bytes,
@@ -274,17 +267,5 @@ impl Meter {
             })
         });
         join_all(disks).await.into_iter().flatten().collect()
-    }
-
-    async fn disk(&self, ip: IpAddr) -> Option<u64> {
-        let address = SocketAddr::new(ip, EXPORTER_PORT);
-        let uri = format!("http://{address}/metrics").parse().ok()?;
-        let response = self.http.get(uri).await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let body = Limited::new(response.into_body(), EXPORTER_LIMIT);
-        let body = body.collect().await.ok()?.to_bytes();
-        read_disk(std::str::from_utf8(&body).ok()?)
     }
 }

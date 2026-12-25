@@ -16,7 +16,7 @@ granit is a Kubernetes operator written in Rust with [kube-rs](https://kube.rs).
 | Nightly backups | Available |
 | Restore into a new database, without touching the original | Available |
 | Recover a deleted database for 7 days, then erase it | Available |
-| Access by identity, without shared passwords | Planned |
+| Access by FerrisKey identity, without shared passwords, on PostgreSQL 18 | Available |
 | Major version upgrades | Not supported yet |
 
 ## How it works
@@ -43,7 +43,7 @@ k3d cluster create granit --image rancher/k3s:v1.36.8-k3s1
 
 The script installs CloudNativePG and granit, creates the `boutique-db` database in the `boutique` namespace and runs a query against it.
 
-Until access by identity exists, the password is in the `<name>-app` secret:
+While a database has nobody in `spec.access`, it opens with the password of the `<name>-app` secret:
 
 ```sh
 kubectl -n boutique get secret boutique-db-app -o 'jsonpath={.data.password}' | base64 -d
@@ -77,9 +77,52 @@ For a release, use `v1.2.3` in the two URLs and `1.2.3` as the image tag.
 | `Ready` | `True` when the database is running with all its copies. Its `observedGeneration` is the last request CloudNativePG has handled. |
 | `Accepted` | `True` when the last request was applied. Otherwise, the message says why. |
 | `BackedUp` | `True` when the last backup that finished succeeded. Otherwise, the message says why. Present when backups are enabled. |
-| `AccessGranted` | `False` until access rules take effect. Present when `spec.access` is not empty. |
+| `AccessGranted` | `True` when every copy of the database applies the last access list. Otherwise, the message says why. Present when `spec.access` is not empty. |
 
 granit refuses major version upgrades for now, and reports it in `Accepted`.
+
+## Access by identity
+
+People, applications and agents open a database with their FerrisKey account. The check is done inside PostgreSQL by [granit-oauth](https://github.com/calada-cloud/granit-oauth), which also says how to prepare the realm and how to connect with `psql`.
+
+```sh
+kubectl -n granit create configmap identity \
+  --from-literal IDENTITY_ISSUER=https://id.example.org/realms/calada
+kubectl -n granit rollout restart deploy/granit
+```
+
+| Optional setting | Default |
+|---|---|
+| `IDENTITY_AUDIENCE` | `granit`. It is both the client scope to ask for and the audience of the tokens. |
+| `IDENTITY_CA` | The certificate authorities of the system. Otherwise, one or more certificates in PEM. |
+
+It needs PostgreSQL 18, Kubernetes 1.35 and containerd 2.1.
+
+> **This restarts every PostgreSQL 18 database once**, when granit has read the keys of the realm.
+
+`name` in `spec.access` is what the token contains:
+
+| `kind` | `name` |
+|---|---|
+| `User`, `Application`, `Agent` | The `sub` of the account, `01a2ab61-5748-787a-9830-0658b4b66348` |
+| `Group` | The path of the group with its organization, `/example/web` |
+
+| `role` | PostgreSQL role to connect with | What it opens |
+|---|---|---|
+| `read` | `read` | Reading every table |
+| `write` | `write` | Reading and changing the rows of every table |
+| `admin` | `app` | Everything in the database, its tables included |
+
+What to know:
+
+- **As soon as `spec.access` has one entry, the password of the `<name>-app` secret stops working** for new connections to that database. Emptying the list, or deleting and recovering the database, does not bring it back: nobody can connect until somebody is listed.
+- Changing the list does not restart the database. When `AccessGranted` is `True` for the last generation, somebody who was removed cannot connect any more, and their open sessions are closed before their next query. A query that is running can last until its session is one hour old.
+- Every session is closed after one hour, even during a query.
+- Leaving a group in FerrisKey takes effect with the next token, and after one hour at most for a session that is open.
+- granit reads the keys of the realm every 5 minutes. After a rotation, tokens signed with a new key can be refused until then.
+- When `AccessGranted` is `False` with the reason `UnknownIdentity`, its message lists the names that nobody can have. The others are in force.
+- If granit cannot read the keys the first time, nothing changes in the databases that exist, and a new database with a list opens for nobody until it can. Later, it keeps the last keys.
+- Removing the `identity` ConfigMap and restarting granit brings the passwords back everywhere.
 
 ## Backups
 
@@ -197,8 +240,6 @@ The first version is ready when:
 4. A resource with `restoreFrom` creates a usable copy and leaves the original unchanged. Done.
 5. A deleted database can be recovered during its retention period. Done.
 6. An end-to-end test on k3d checks all of the above.
-
-Access by FerrisKey identity comes next. It needs a PostgreSQL module that validates OAuth tokens, which will start as a separate prototype.
 
 ## License
 

@@ -156,7 +156,12 @@ echo "ok   the use is reported: $(usage cpu) CPU, $(usage memory) memory, $(usag
 # Restarting the store forgets every temporary credential: only new ones work.
 kubectl -n storage rollout restart deploy/rustfs
 kubectl -n storage rollout status deploy/rustfs --timeout 120s
-s3 "s3.create_bucket(Bucket='backups')"
+# A pod can be ready before its Service leads to it.
+tries=0
+until s3 "s3.create_bucket(Bucket='backups')"; do
+  ((++tries < 10))
+  sleep 1
+done
 kubectl -n granit rollout restart deploy/granit
 kubectl -n granit rollout status deploy/granit --timeout 120s
 kubectl create -f - <<'Y'
@@ -167,6 +172,59 @@ spec: { cluster: { name: boutique-db } }
 Y
 kubectl -n boutique wait --for 'jsonpath={.status.phase}=completed' --timeout 300s backup/after-renewal
 echo "ok   the running database uses the renewed credentials"
+
+mkdir -p target/identity
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=identity -addext basicConstraints=critical,CA:FALSE -addext subjectAltName=DNS:identity.storage.svc \
+  -keyout target/identity/key.pem -out target/identity/cert.pem 2>/dev/null
+issuer=https://identity.storage.svc:8443/realms/calada
+base64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+modulus=$(openssl rsa -in target/identity/key.pem -noout -modulus | cut -d= -f2 | python3 -c 'import sys; sys.stdout.buffer.write(bytes.fromhex(sys.stdin.read()))' | base64url)
+token() { # token <sub> <groups>
+  local now signed
+  now=$(date +%s)
+  signed=$(printf '{"alg":"RS256","kid":"test"}' | base64url).$(printf '{"iss":"%s","sub":"%s","aud":["granit"],"typ":"Bearer","exp":%s,"groups":%s}' "$issuer" "$1" $((now + 600)) "$2" | base64url)
+  echo "$signed.$(printf %s "$signed" | openssl dgst -sha256 -sign target/identity/key.pem -binary | base64url)"
+}
+as() { # as <token> <role> <sql>
+  kubectl -n boutique exec -i client -- python3 - "$2" "$1" "$3" <tests/connect.py
+}
+granted() { # granted : waits until the last access list is in force
+  local generation
+  generation=$(kubectl -n boutique get postgres boutique-db -o 'jsonpath={.metadata.generation}')
+  for _ in {1..90}; do
+    [[ $(kubectl -n boutique get postgres boutique-db -o 'jsonpath={range .status.conditions[?(@.type=="AccessGranted")]}{.status} {.observedGeneration}{end}') == "True $generation" ]] && return
+    sleep 2
+  done
+  echo "FAIL the access list is in force"; exit 1
+}
+kubectl -n storage create secret generic identity --from-file target/identity/key.pem --from-file target/identity/cert.pem \
+  --from-literal "openid-configuration={\"issuer\":\"$issuer\",\"jwks_uri\":\"$issuer/keys\"}" \
+  --from-literal "keys={\"keys\":[{\"kid\":\"test\",\"kty\":\"RSA\",\"n\":\"$modulus\",\"e\":\"AQAB\"}]}"
+sed "s|IMAGE|$postgres|" tests/identity.yaml | kubectl apply -f -
+kubectl -n storage wait --for condition=Ready --timeout 60s pod/identity
+
+lea=01a2ab61-5748-787a-9830-0658b4b66348 paul=01a2ab61-5748-787a-9830-000000000002
+kubectl -n boutique patch postgres boutique-db --type merge -p "{\"spec\":{\"access\":[{\"kind\":\"User\",\"name\":\"$lea\",\"role\":\"read\"}]}}"
+kubectl -n boutique wait --for 'jsonpath={.status.conditions[?(@.type=="AccessGranted")].reason}=NotConfigured' --timeout 30s postgres/boutique-db
+kubectl -n granit create configmap identity --from-literal "IDENTITY_ISSUER=$issuer" --from-file IDENTITY_CA=target/identity/cert.pem
+kubectl -n granit rollout restart deploy/granit
+kubectl -n granit rollout status deploy/granit --timeout 60s
+granted
+same "a database that exists opens with an identity" "found granite" "$(as "$(token $lea '[]')" read "$row")"
+same "read cannot write" "permission denied for table orders" "$(as "$(token $lea '[]')" read "delete from orders")"
+refused='OAuth bearer authentication failed for user "read"'
+same "somebody who is not listed is refused" "$refused" "$(as "$(token $paul '["/example/web"]')" read "$row")"
+for mode in require disable; do
+  answer=$(kubectl -n boutique exec client -- env "PGPASSWORD=$password" "PGSSLMODE=$mode" psql -h "$host" -U app -d app -Atc "$row" 2>&1) || true
+  [[ $answer != *"found granite"* ]] || { echo "FAIL the password opens nothing any more"; exit 1; }
+done
+echo "ok   the password opens nothing any more"
+before=$(source_pod)
+kubectl -n boutique patch postgres boutique-db --type merge -p '{"spec":{"access":[{"kind":"Group","name":"/example/web","role":"admin"}]}}'
+granted
+same "a person who was removed is refused" "$refused" "$(as "$(token $lea '[]')" read "$row")"
+same "a member of a group administers the database" "app" "$(as "$(token $paul '["/example/web"]')" app "create table notes (id int); select tableowner from pg_tables where tablename = 'notes'")"
+same "a new access list does not restart the database" "$before" "$(source_pod)"
 
 kubectl -n boutique delete postgres boutique-db --timeout 30s
 kubectl -n boutique wait --for condition=cnpg.io/hibernation --timeout 180s cluster/boutique-db
@@ -179,3 +237,4 @@ kubectl create -f - <<<"$old"
 kubectl -n granit scale deploy/granit --replicas 1
 erased boutique-db
 echo "ok   a deadline that passed while granit was stopped erases the data at its next start"
+same "nothing is left of its permissions" "" "$(kubectl -n boutique get databases.postgresql.cnpg.io -o name)"

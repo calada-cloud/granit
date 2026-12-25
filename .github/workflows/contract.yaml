@@ -1,0 +1,26 @@
+name: contract
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CONTRACT: https://raw.githubusercontent.com/calada-cloud/contracts/main/crds
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          persist-credentials: false
+      - run: |
+          stale=0
+          for copy in contract/*.yaml; do
+            current="$RUNNER_TEMP/${copy##*/}"
+            curl -sSfL --retry 3 "$CONTRACT/${copy##*/}" -o "$current"
+            diff -u "$copy" "$current" || stale=1
+          done
+          exit "$stale"

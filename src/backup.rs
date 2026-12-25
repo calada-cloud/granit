@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Context;
 use futures::future::join_all;
 use k8s_openapi::{apimachinery::pkg::apis::meta::v1::Time, jiff::Timestamp};
 use kube::{
@@ -12,7 +13,7 @@ use serde_json::{Value, json};
 use crate::{
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal},
     contract::{Postgres, RestoreFrom},
-    restore,
+    deletion, restore,
     storage::{ACCESS_KEY_ID, Location, REGION, SECRET, SECRET_ACCESS_KEY, SESSION_TOKEN, Storage},
 };
 
@@ -88,7 +89,20 @@ pub fn credentials(access: Access, existing: Option<&DynamicObject>) -> Option<S
 
 pub fn needs_storage(cluster: &DynamicObject) -> bool {
     let reads_a_backup = cluster.data.pointer("/spec/externalClusters").is_some();
-    is_archived(cluster) || (reads_a_backup && !Observed::read(cluster).is_ready())
+    !deletion::is_stopped(cluster)
+        && (is_archived(cluster) || (reads_a_backup && !Observed::read(cluster).is_ready()))
+}
+
+pub fn is_restoring(cluster: &DynamicObject, archive: &str) -> bool {
+    let sources = cluster.data["spec"]["externalClusters"].as_array();
+    let reads_it = |source: &Value| source["barmanObjectStore"]["serverName"] == archive;
+    sources.is_some_and(|sources| sources.iter().any(reads_it))
+        && !Observed::read(cluster).is_ready()
+}
+
+pub fn left_by(cluster: &DynamicObject, backups: &[DynamicObject]) -> Option<String> {
+    let has_backups = is_archived(cluster) || of(cluster, backups).next().is_some();
+    has_backups.then(|| cluster.annotations().get(ARCHIVE).cloned())?
 }
 
 pub fn store(location: &Location, namespace: &str, archive: &str) -> Value {
@@ -350,6 +364,24 @@ impl Backups {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn suspend(&self, namespace: &str, name: &str) -> kube::Result<()> {
+        let schedules = Api::<DynamicObject>::namespaced_with(
+            self.client.clone(),
+            namespace,
+            &schedule_resource(),
+        );
+        let patch = Patch::Merge(json!({ "spec": { "suspend": true } }));
+        match schedules.patch(name, &PatchParams::default(), &patch).await {
+            Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
+            result => result.map(drop),
+        }
+    }
+
+    pub async fn erase(&self, namespace: &str, archive: &str) -> anyhow::Result<usize> {
+        let storage = self.storage.as_ref().context("no backup storage")?;
+        storage.erase(namespace, archive).await
     }
 
     pub async fn renew(&self) -> kube::Result<()> {

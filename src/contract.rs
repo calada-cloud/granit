@@ -6,6 +6,7 @@
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Condition, Time};
 use kube::CustomResource;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize)]
 #[kube(
@@ -29,6 +30,8 @@ pub struct PostgresSpec {
     pub restore_from: Option<RestoreFrom>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub access: Vec<Access>,
+    #[serde(default)]
+    pub deletion: Deletion,
 }
 
 fn one() -> i32 {
@@ -83,6 +86,25 @@ pub struct RestoreFrom {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Deletion {
+    #[serde(default = "one_week")]
+    pub retain_days: u16,
+}
+
+fn one_week() -> u16 {
+    7
+}
+
+impl Default for Deletion {
+    fn default() -> Self {
+        Self {
+            retain_days: one_week(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Access {
     pub kind: String,
     pub name: String,
@@ -130,4 +152,36 @@ impl Usage {
 pub struct Endpoint {
     pub host: String,
     pub port: i32,
+}
+
+#[derive(CustomResource, Clone, Debug, Deserialize, Serialize)]
+#[kube(
+    group = "calada.cloud",
+    version = "v1alpha1",
+    kind = "DeletedService",
+    plural = "deletedservices",
+    namespaced,
+    status = "DeletedServiceStatus",
+    schema = "disabled"
+)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedServiceSpec {
+    #[serde(default)]
+    pub recover: bool,
+    pub deleted_at: Time,
+    pub source: Source,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Source {
+    pub kind: String,
+    pub name: String,
+    pub spec: Value,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedServiceStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub erase_at: Option<Time>,
 }

@@ -244,7 +244,7 @@ fn credentials_are_renewed_while_a_backup_is_written_or_read() {
         object(json!({
             "metadata": { "name": "boutique-db" },
             "spec": spec,
-            "status": { "conditions": conditions },
+            "status": { "readyInstances": 1, "conditions": conditions },
         }))
     };
     let archived = json!({ "backup": { "barmanObjectStore": {} } });

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::{
     backup::Report,
     contract::Postgres,
+    deletion::{self, HIBERNATION},
     restore::{self, RESTORED_FROM},
 };
 
@@ -54,6 +55,8 @@ pub enum Refusal {
     UpgradeNotSupported { from: String, to: String },
     #[error("a CloudNativePG cluster with this name exists and does not belong to granit")]
     NameTaken,
+    #[error("a deleted database still has this name: recover it, or wait until its data is erased")]
+    NameTakenByDeleted,
     #[error("CloudNativePG refused the request: {0}")]
     RefusedByEngine(String),
 }
@@ -68,7 +71,7 @@ impl Refusal {
             Self::RestoreStorageUnavailable => "RestoreStorageUnavailable",
             Self::RestoreWouldOverwrite => "RestoreWouldOverwrite",
             Self::UpgradeNotSupported { .. } => "UpgradeNotSupported",
-            Self::NameTaken => "NameTaken",
+            Self::NameTaken | Self::NameTakenByDeleted => "NameTaken",
             Self::RefusedByEngine(_) => "RefusedByEngine",
         }
     }
@@ -76,6 +79,7 @@ impl Refusal {
     pub fn is_about_another_database(&self) -> bool {
         match self {
             Self::NameTaken
+            | Self::NameTakenByDeleted
             | Self::RestoreSourceNotFound(_)
             | Self::NoBackupToRestore(_)
             | Self::RestoreVersionMismatch { .. }
@@ -107,16 +111,8 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
 
     let mut restore = spec.restore_from.as_ref().map(restore::mark);
     if let Some(cluster) = existing {
-        if !is_managed(cluster) {
-            return Err(Refusal::NameTaken);
-        }
-        // It could be the data of a deleted database with the same name, not
-        // the copy that was asked for.
-        let restored_from = cluster.annotations().get(RESTORED_FROM);
-        if restore.is_some() && restore.as_ref() != restored_from {
-            return Err(Refusal::RestoreWouldOverwrite);
-        }
-        restore = restored_from.cloned();
+        check_owner(postgres, cluster)?;
+        restore = cluster.annotations().get(RESTORED_FROM).cloned();
         let running = cluster.labels().get(VERSION).cloned().unwrap_or_default();
         if running != spec.version {
             return Err(Refusal::UpgradeNotSupported {
@@ -128,7 +124,7 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
 
     let reserved = json!({ "cpu": spec.resources.cpu, "memory": spec.resources.memory });
     // No owner reference on purpose: deleting a Postgres must never delete its
-    // data. See "Deleting a database" in the README.
+    // data before the deadline. See "Deleting a database" in the README.
     let mut desired = json!({
         "apiVersion": "postgresql.cnpg.io/v1",
         "kind": "Cluster",
@@ -136,6 +132,7 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
             "name": postgres.name_any(),
             "namespace": postgres.namespace(),
             "labels": { MANAGED_BY: MANAGER, VERSION: spec.version },
+            "annotations": { HIBERNATION: "off" },
         },
         "spec": {
             "instances": spec.replicas,
@@ -148,12 +145,28 @@ pub fn desired(postgres: &Postgres, existing: Option<&DynamicObject>) -> Result<
         },
     });
     if let Some(restore) = restore {
-        desired["metadata"]["annotations"] = json!({ RESTORED_FROM: restore });
+        desired["metadata"]["annotations"][RESTORED_FROM] = json!(restore);
         if let Some(cluster) = existing {
             restore::keep(&mut desired, cluster);
         }
     }
     Ok(desired)
+}
+
+pub fn check_owner(postgres: &Postgres, cluster: &DynamicObject) -> Result<(), Refusal> {
+    if !is_managed(cluster) {
+        return Err(Refusal::NameTaken);
+    }
+    if deletion::is_erasing(cluster) {
+        return Err(Refusal::NameTakenByDeleted);
+    }
+    // It could be the data of a deleted database with the same name, not
+    // the copy that was asked for.
+    let restore = postgres.spec.restore_from.as_ref().map(restore::mark);
+    if restore.is_some() && restore.as_ref() != cluster.annotations().get(RESTORED_FROM) {
+        return Err(Refusal::RestoreWouldOverwrite);
+    }
+    Ok(())
 }
 
 pub fn is_managed(cluster: &DynamicObject) -> bool {
@@ -186,6 +199,8 @@ pub struct ObservedCondition {
     #[serde(rename = "type")]
     pub kind: String,
     pub status: String,
+    #[serde(default)]
+    pub reason: String,
     pub observed_generation: Option<i64>,
 }
 
@@ -204,7 +219,8 @@ impl Observed {
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready().is_some_and(|ready| ready.status == "True")
+        self.ready_instances.is_some_and(|ready| ready > 0)
+            && self.ready().is_some_and(|ready| ready.status == "True")
     }
 
     fn ready(&self) -> Option<&ObservedCondition> {

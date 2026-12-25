@@ -14,7 +14,12 @@ k3d image import granit:dev --cluster "$k3d"
 kubectl apply --server-side -f "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v$cnpg/cnpg-$cnpg.yaml"
 kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager --timeout 180s
 kubectl apply -f contract/
-kubectl wait --for condition=Established --timeout 60s crd postgreses.calada.cloud
+# It fails at once on a CRD that has no status yet.
+tries=0
+until kubectl wait --for condition=Established --timeout 60s crd postgreses.calada.cloud deletedservices.calada.cloud; do
+  ((++tries < 10))
+  sleep 1
+done
 kubectl apply -f tests/storage.yaml
 kubectl -n storage rollout status deploy/rustfs --timeout 120s
 postgres=$(grep -o 'ghcr.io/cloudnative-pg/postgresql:18[^"]*' src/cluster.rs)
@@ -76,11 +81,19 @@ kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-
 same "the database has more memory" 768Mi "$(kubectl -n boutique get pods -l cnpg.io/cluster=boutique-db -o 'jsonpath={.items[*].spec.containers[0].resources.limits.memory}')"
 expect "the row survives a memory increase" "found granite" "$row"
 
-kubectl -n boutique delete postgres boutique-db
-sed 's/cpu: "2"/cpu: 250m/; s/4Gi/768Mi/; s/50Gi/1Gi/' examples/postgres.yaml | kubectl apply -f -
+kubectl -n boutique delete postgres boutique-db --timeout 30s
+kubectl -n boutique wait --for condition=cnpg.io/hibernation --timeout 120s cluster/boutique-db
+same "a deleted database has no pod left" "" "$(kubectl -n boutique get pods -l cnpg.io/cluster=boutique-db -o name)"
+echo "ok   it can be recovered until $(kubectl -n boutique get deletedservice postgres-boutique-db -o 'jsonpath={.status.eraseAt}' | grep .)"
+sed 's/cpu: "2"/cpu: 250m/; s/4Gi/512Mi/; s/50Gi/1Gi/' examples/postgres.yaml | kubectl apply -f -
+kubectl -n boutique wait --for 'jsonpath={.status.conditions[?(@.type=="Accepted")].reason}=NameTaken' --timeout 30s postgres/boutique-db
+kubectl -n boutique delete postgres boutique-db --timeout 30s
+echo "ok   a new database cannot take its name"
+kubectl -n boutique patch deletedservice postgres-boutique-db --type merge -p '{"spec":{"recover":true}}'
+kubectl -n boutique wait --for delete --timeout 30s deletedservice/postgres-boutique-db
 kubectl -n boutique wait --for condition=Ready --timeout 300s postgres/boutique-db
-expect "the row survives deleting and recreating the Postgres" "found granite" "$row"
-same "in the same cluster" "$uid" "$(cluster)"
+expect "the row is back after a recovery" "found granite" "$row"
+same "in the same cluster, with the same memory and no access" "$uid 768Mi " "$(cluster) $(kubectl -n boutique get postgres boutique-db -o 'jsonpath={.spec.resources.memory} {.spec.access}')"
 
 kubectl create -f - <<'Y'
 apiVersion: postgresql.cnpg.io/v1
@@ -118,6 +131,23 @@ same "the source was not restarted" "$before" "$(source_pod)"
 kubectl -n boutique wait --for condition=BackedUp --timeout 300s postgres/boutique-db-copy
 echo "ok   the copy has its own backups"
 
+left() { # left <name> : what is left of a database, in the cluster and in the bucket
+  kubectl -n boutique get "cluster/$1" "postgres/$1" "deletedservice/postgres-$1" --ignore-not-found -o name
+  kubectl -n boutique get pods,pvc,secrets -l "cnpg.io/cluster=$1" -o name
+  s3 "print(*{o['Key'].split('/')[1] for o in s3.list_objects_v2(Bucket='backups', Prefix='boutique/').get('Contents', []) if o['Key'].split('/')[1].rpartition('-')[0] == '$1'})" | grep . || true
+}
+erased() { # erased <name>
+  for _ in {1..60}; do [[ -z $(left "$1") ]] && return; sleep 2; done
+  echo "FAIL $1 is erased: $(left "$1")"; exit 1
+}
+kubectl -n boutique patch postgres boutique-db-copy --type merge -p '{"spec":{"deletion":{"retainDays":0}}}'
+[[ $(left boutique-db-copy) == *boutique-db-copy-1* ]] || { echo "FAIL the copy has a volume and backups before it is erased"; exit 1; }
+source_backups=$(left boutique-db)
+kubectl -n boutique delete postgres boutique-db-copy --timeout 180s
+erased boutique-db-copy
+echo "ok   without a retention, the cluster, its volume and its backups are erased"
+same "nothing of the other database is erased" "$source_backups" "$(left boutique-db)"
+
 usage() { kubectl -n boutique get postgres boutique-db -o "jsonpath={.status.usage.$1}"; }
 kubectl -n boutique wait --for 'jsonpath={.status.usage.memory}' --timeout 420s postgres/boutique-db
 kubectl -n boutique wait --for 'jsonpath={.status.usage.measuredAt}' --timeout 10s postgres/boutique-db
@@ -137,3 +167,15 @@ spec: { cluster: { name: boutique-db } }
 Y
 kubectl -n boutique wait --for 'jsonpath={.status.phase}=completed' --timeout 300s backup/after-renewal
 echo "ok   the running database uses the renewed credentials"
+
+kubectl -n boutique delete postgres boutique-db --timeout 30s
+kubectl -n boutique wait --for condition=cnpg.io/hibernation --timeout 180s cluster/boutique-db
+kubectl -n granit scale deploy/granit --replicas 0
+kubectl -n granit wait --for delete pod -l app.kubernetes.io/name=granit --timeout 60s
+old=$(kubectl -n boutique get deletedservice postgres-boutique-db -o json | python3 -c 'import json, sys, datetime as d; s = json.load(sys.stdin); m = s["metadata"]; s["metadata"] = {k: m[k] for k in ("name", "namespace", "labels", "annotations")}; s["spec"]["deletedAt"] = (d.datetime.now(d.timezone.utc) - d.timedelta(days=8)).strftime("%Y-%m-%dT%H:%M:%SZ"); del s["status"]; print(json.dumps(s))')
+kubectl -n boutique delete deletedservice postgres-boutique-db
+kubectl create -f - <<<"$old"
+[[ $(left boutique-db) == *persistentvolumeclaim* ]] || { echo "FAIL the data outlives the deadline while granit is stopped"; exit 1; }
+kubectl -n granit scale deploy/granit --replicas 1
+erased boutique-db
+echo "ok   a deadline that passed while granit was stopped erases the data at its next start"

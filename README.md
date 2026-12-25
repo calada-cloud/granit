@@ -12,11 +12,10 @@ granit is a Kubernetes operator written in Rust with [kube-rs](https://kube.rs).
 |---|---|
 | Create a PostgreSQL 17 or 18 database | Available |
 | Change CPU, memory, storage or the number of copies | Available |
-| Keep the data when the `Postgres` resource is deleted | Available |
 | Report the CPU, memory and storage really used | Available |
 | Nightly backups | Available |
 | Restore into a new database, without touching the original | Available |
-| Recover a deleted database for 7 days, then erase it | Planned |
+| Recover a deleted database for 7 days, then erase it | Available |
 | Access by identity, without shared passwords | Planned |
 | Major version upgrades | Not supported yet |
 
@@ -31,7 +30,7 @@ Postgres resource ──▶ granit ──▶ CloudNativePG Cluster ──▶ Pos
 granit compares what was requested with what exists, then closes the gap. It has two limits by design:
 
 - **Quotas** belong to the `api` service.
-- **The `Postgres` resource** is defined in the `contracts` repository. [`contract/postgres.yaml`](contract/postgres.yaml) is a copy.
+- **The `Postgres` and `DeletedService` resources** are defined in the `contracts` repository. The files in [`contract/`](contract) are copies.
 
 ## Quick start
 
@@ -113,7 +112,7 @@ When nothing can be restored, no database is created and `Accepted` says why:
 | `NoBackupToRestore` | No backup succeeded, or none early enough. granit looks again every minute. |
 | `RestoreVersionMismatch` | The original runs another PostgreSQL version. |
 | `RestoreStorageUnavailable` | The backup storage is not configured, or cannot be opened. |
-| `RestoreWouldOverwrite` | A deleted database left its data under the name of the copy. |
+| `RestoreWouldOverwrite` | Another database left its data under the name of the copy. |
 
 ## Usage
 
@@ -129,16 +128,27 @@ The first measure waits up to 90 seconds for all the values. After that, a value
 
 ## Deleting a database
 
-Deleting a `Postgres` resource does not delete its data: the CloudNativePG `Cluster` keeps running. To get the database back, create the resource again with the same name and version.
+Deleting a `Postgres` stops its database and keeps its data for `spec.deletion.retainDays` days, 7 by default. Until then, a [`DeletedService`](contract/deleted-service.yaml) named `postgres-<name>` holds its place, and `status.eraseAt` says when the data goes.
 
-`spec.deletion.retainDays` has no effect yet. To erase the data for good, delete the `Postgres` resource first, then its cluster:
+To get the database back:
 
 ```sh
-kubectl -n <namespace> delete postgres <name>
-kubectl -n <namespace> delete clusters.postgresql.cnpg.io <name>
+kubectl -n <namespace> patch deletedservice postgres-<name> --type merge -p '{"spec":{"recover":true}}'
 ```
 
-> **The second command permanently deletes the data.**
+It comes back with its data, version, copies and resources, and without any access. While the `DeletedService` exists, another `Postgres` of the same name is refused with the reason `NameTaken`. If one was created anyway, the recovery waits until it is deleted.
+
+> **At `eraseAt`, granit permanently deletes the cluster, its volumes and its backups.** With `retainDays: 0`, it does so as soon as the `Postgres` is deleted, and there is no `DeletedService`.
+
+What to know:
+
+- CloudNativePG only stops a database that is healthy. One that is not, for example because one of its copies cannot start, keeps running until it is healthy again or erased.
+- Backups are not erased while a copy is being restored from them.
+- If the backup storage cannot be opened at the deadline, the cluster is erased and the `DeletedService` stays until the backups are too. With `retainDays: 0`, the `Postgres` stays instead.
+- In a bucket with versioning, the old versions of the backups stay until a lifecycle rule removes them. A storage class with the reclaim policy `Retain` keeps the volumes.
+- Deleting a namespace deletes its databases at once, without a retention. Their backups stay in the bucket.
+- Deleting a `DeletedService` by hand cancels the erasing: the stopped cluster and its backups stay. A new `Postgres` with the same name and version gets that data back.
+- Every `Postgres` has a finalizer, so it cannot be deleted while granit is stopped. Delete the databases before you uninstall granit.
 
 ## Development
 
@@ -158,7 +168,7 @@ The first version is ready when:
 2. Increasing storage or memory does not recreate the database.
 3. A backup runs every night, and `status.lastBackupAt` shows it. Done.
 4. A resource with `restoreFrom` creates a usable copy and leaves the original unchanged. Done.
-5. A deleted database can be recovered during its retention period.
+5. A deleted database can be recovered during its retention period. Done.
 6. An end-to-end test on k3d checks all of the above.
 
 Access by FerrisKey identity comes next. It needs a PostgreSQL module that validates OAuth tokens, which will start as a separate prototype.

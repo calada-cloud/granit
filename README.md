@@ -17,6 +17,7 @@ granit is a Kubernetes operator written in Rust with [kube-rs](https://kube.rs).
 | Restore into a new database, without touching the original | Available |
 | Recover a deleted database for 7 days, then erase it | Available |
 | Access by FerrisKey identity, without shared passwords, on PostgreSQL 18 | Available |
+| Open databases from outside the cluster, by identity only | Available |
 | Major version upgrades | Not supported yet |
 
 ## How it works
@@ -78,6 +79,7 @@ For a release, use `v1.2.3` in the two URLs and `1.2.3` as the image tag.
 | `Accepted` | `True` when the last request was applied. Otherwise, the message says why. |
 | `BackedUp` | `True` when the last backup that finished succeeded. Otherwise, the message says why. Present when backups are enabled. |
 | `AccessGranted` | `True` when every copy of the database applies the last access list. Otherwise, the message says why. Present when `spec.access` is not empty. |
+| `Reachable` | `True` when the database has an address outside the cluster. Otherwise, the message says why. Present when access from outside is configured. |
 
 granit refuses major version upgrades for now, and reports it in `Accepted`.
 
@@ -123,6 +125,39 @@ What to know:
 - When `AccessGranted` is `False` with the reason `UnknownIdentity`, its message lists the names that nobody can have. The others are in force.
 - If granit cannot read the keys the first time, nothing changes in the databases that exist, and a new database with a list opens for nobody until it can. Later, it keeps the last keys.
 - Removing the `identity` ConfigMap and restarting granit brings the passwords back everywhere.
+
+## Access from outside the cluster
+
+Without this setting, no database can be reached from outside the cluster. With it, each database whose access list is in force gets an address, `<name>.<namespace>.<domain>`, and a certificate for that name. `status.externalEndpoint` says when it is there.
+
+```sh
+kubectl -n granit create configmap external-access \
+  --from-literal EXTERNAL_DOMAIN=db.example.org \
+  --from-literal EXTERNAL_ISSUER=letsencrypt \
+  --from-file EXTERNAL_CA=authorities.pem
+kubectl -n granit rollout restart deploy/granit
+```
+
+| Setting | Content |
+|---|---|
+| `EXTERNAL_DOMAIN` | The domain that the addresses are under. |
+| `EXTERNAL_ISSUER` | The `ClusterIssuer` of cert-manager that signs the certificates. |
+| `EXTERNAL_CA` | The root certificates that the issuer can lead to, in PEM. CloudNativePG needs them, and a public issuer does not provide them. |
+
+The platform has to provide:
+
+- The `identity` settings above. Without them, `external-access` is ignored.
+- [cert-manager](https://cert-manager.io), with an issuer that workstations trust. `psql` then needs no file: `sslmode=verify-full sslrootcert=system`.
+- Services of type `LoadBalancer`, with one address per database.
+- The DNS. The service of each database has the `external-dns.alpha.kubernetes.io/hostname` annotation, which [ExternalDNS](https://github.com/kubernetes-sigs/external-dns) reads. granit does not check that the name resolves.
+
+What to know:
+
+- A database opens to the outside only when all its copies refuse passwords, so somebody has to be in `spec.access`. PostgreSQL 17 databases never open.
+- Turning this on does not restart the databases. Their certificate changes, also inside the cluster: a client that checks it with `verify-full` has to use the outside name.
+- **`EXTERNAL_CA` has to match the issuer.** Otherwise CloudNativePG refuses the certificate and stops handling changes to these databases, which keep running.
+- Removing the `external-access` ConfigMap and restarting granit closes the addresses. If `identity` is removed, the addresses are closed before passwords work again.
+- When a database is erased, cert-manager leaves its `<name>-external-tls` secret in the project, unless it runs with `--enable-certificate-owner-ref`.
 
 ## Backups
 

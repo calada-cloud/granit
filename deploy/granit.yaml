@@ -11,7 +11,7 @@ metadata:
 ---
 # granit deletes clusters and deletedservices, nothing else. Kubernetes cannot
 # limit this to the clusters of granit: the code checks their label.
-# The only Secret it can write is granit-backup.
+# The only Secrets it can write are granit-backup and granit-authority.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -43,7 +43,13 @@ rules:
     verbs: [create, patch]
   - apiGroups: [""]
     resources: [secrets]
-    resourceNames: [granit-backup]
+    resourceNames: [granit-backup, granit-authority]
+    verbs: [create, patch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
+  - apiGroups: [cert-manager.io]
+    resources: [certificates]
     verbs: [create, patch]
   - apiGroups: [metrics.k8s.io]
     resources: [pods]
@@ -97,6 +103,9 @@ spec:
                 optional: true
             - configMapRef:
                 name: identity
+                optional: true
+            - configMapRef:
+                name: external-access
                 optional: true
           resources:
             requests: { cpu: 10m, memory: 32Mi }

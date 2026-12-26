@@ -4,6 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cnpg=1.31.0
+cert_manager=1.22.0
 k3d=${K3D_CLUSTER:-granit}
 KUBECONFIG=$(k3d kubeconfig write "$k3d")
 export KUBECONFIG
@@ -12,6 +13,7 @@ trap '[[ $? == 0 ]] || { kubectl -n boutique get postgres,cluster,pods -o wide; 
 docker build -t granit:dev .
 k3d image import granit:dev --cluster "$k3d"
 kubectl apply --server-side -f "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v$cnpg/cnpg-$cnpg.yaml"
+kubectl apply --server-side -f "https://github.com/cert-manager/cert-manager/releases/download/v$cert_manager/cert-manager.yaml"
 kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager --timeout 180s
 kubectl apply -f contract/
 # It fails at once on a CRD that has no status yet.
@@ -225,6 +227,63 @@ granted
 same "a person who was removed is refused" "$refused" "$(as "$(token $lea '[]')" read "$row")"
 same "a member of a group administers the database" "app" "$(as "$(token $paul '["/example/web"]')" app "create table notes (id int); select tableowner from pg_tables where tablename = 'notes'")"
 same "a new access list does not restart the database" "$before" "$(source_pod)"
+
+external() { kubectl -n boutique get postgres boutique-db -o 'jsonpath={.status.externalEndpoint.host}'; }
+same "without the setting, nothing opens outside the cluster" " 0" "$(external) $(kubectl get services -A -l cnpg.io/cluster -o json | python3 -c 'import json, sys; print(sum(s["spec"]["type"] == "LoadBalancer" for s in json.load(sys.stdin)["items"]))')"
+mkdir -p target/authority
+certify() { # certify <name> <signer, or nothing>
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$1" -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign \
+    ${2:+-CA "target/authority/$2.pem" -CAkey "target/authority/$2.key"} -keyout "target/authority/$1.key" -out "target/authority/$1.pem" 2>/dev/null
+}
+certify root ""
+certify intermediate root
+cat target/authority/intermediate.pem target/authority/root.pem >target/authority/chain.pem
+kubectl -n cert-manager rollout status deploy/cert-manager-webhook --timeout 180s
+kubectl -n cert-manager create secret tls databases --cert target/authority/chain.pem --key target/authority/intermediate.key
+tries=0
+until kubectl apply -f - <<<'{"apiVersion": "cert-manager.io/v1", "kind": "ClusterIssuer", "metadata": {"name": "databases"}, "spec": {"ca": {"secretName": "databases"}}}'; do
+  ((++tries < 30))
+  sleep 2
+done
+kubectl -n granit create configmap external-access --from-literal EXTERNAL_DOMAIN=db.example.org --from-literal EXTERNAL_ISSUER=databases \
+  --from-file EXTERNAL_CA=target/authority/root.pem
+kubectl -n granit rollout restart deploy/granit
+kubectl -n granit rollout status deploy/granit --timeout 60s
+kubectl -n boutique wait --for condition=Reachable --timeout 180s postgres/boutique-db
+same "the outside address is published" boutique-db.boutique.db.example.org "$(external)"
+address=$(kubectl -n boutique get service boutique-db-external -o 'jsonpath={.status.loadBalancer.ingress[0].ip}')
+outside() { # outside <host> <command...> : from a machine that is not in the cluster
+  local name=$1
+  shift
+  docker run --rm -i --network "k3d-$k3d" --add-host "$name:$address" -v "$PWD/target/authority/root.pem:/root.pem:ro" \
+    -e "HOST=$name" -e AUTHORITY=/root.pem -e "PGPASSWORD=$password" "$postgres" "$@"
+}
+token_outside() { outside "$1" python3 - app "$(token $paul '["/example/web"]')" "$row" <tests/connect.py; }
+for _ in {1..30}; do
+  answer=$(token_outside boutique-db.boutique.db.example.org) || true
+  [[ $answer == "found granite" ]] && break
+  sleep 2
+done
+same "an identity opens it from outside, with a verified certificate" "found granite" "$answer"
+answer=$(token_outside other-db.boutique.db.example.org)
+[[ $answer == *"ostname mismatch"* ]] || { echo "FAIL another name is refused: $answer"; exit 1; }
+echo "ok   another name is refused"
+answer=$(outside boutique-db.boutique.db.example.org psql "host=boutique-db.boutique.db.example.org user=app dbname=app sslmode=verify-full sslrootcert=/root.pem require_auth=scram-sha-256" -Atc "$row" 2>&1) || true
+[[ $answer == *"authentication method requirement"* ]] || { echo "FAIL the password is refused from outside: $answer"; exit 1; }
+echo "ok   the password is refused from outside"
+same "the address inside the cluster keeps working" "found granite" "$(as "$(token $paul '["/example/web"]')" app "$row")"
+same "opening to the outside does not restart the database" "$before" "$(source_pod)"
+
+kubectl -n granit delete configmap identity
+kubectl -n granit rollout restart deploy/granit
+kubectl -n granit rollout status deploy/granit --timeout 60s
+kubectl -n boutique wait --for delete --timeout 60s service/boutique-db-external
+for _ in {1..60}; do
+  [[ $(kubectl -n boutique get cluster boutique-db -o 'jsonpath={.spec.postgresql.pg_hba}') == "" ]] && break
+  sleep 2
+done
+expect "without an identity provider, the password works again" "found granite" "$row"
+same "but only inside the cluster" "" "$(external)$(kubectl -n boutique get service boutique-db-external --ignore-not-found -o name)"
 
 kubectl -n boutique delete postgres boutique-db --timeout 30s
 kubectl -n boutique wait --for condition=cnpg.io/hibernation --timeout 180s cluster/boutique-db

@@ -121,6 +121,8 @@ pub struct PostgresStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<Endpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_endpoint: Option<Endpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ready_replicas: Option<i32>,

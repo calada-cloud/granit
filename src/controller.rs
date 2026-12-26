@@ -28,6 +28,7 @@ use crate::{
     contract::{DeletedService, Postgres, PostgresStatus},
     deletion::{self, Deletions},
     exporter::Exporter,
+    external::{External, Zone},
     identity::{Granted, Identity},
     realm::Realm,
     status,
@@ -41,6 +42,7 @@ pub struct Operator {
     backups: Backups,
     deletions: Deletions,
     identity: Identity,
+    external: External,
 }
 
 pub async fn run(client: Client) -> anyhow::Result<()> {
@@ -52,6 +54,10 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
     if realm.is_none() {
         warn!("no identity provider: databases are opened with a password");
     }
+    let mut zone = Zone::from_env()?;
+    if realm.is_none() && zone.take().is_some() {
+        warn!("no identity provider: databases do not open from outside the cluster");
+    }
     let exporter = Exporter::new();
     let databases = Api::<Postgres>::all(client.clone());
     let clusters = Api::<DynamicObject>::all_with(client.clone(), &cluster::resource());
@@ -62,6 +68,7 @@ pub async fn run(client: Client) -> anyhow::Result<()> {
         backups: Backups::new(client.clone(), storage),
         deletions: Deletions::new(client.clone()),
         identity: Identity::new(client.clone(), realm, exporter),
+        external: External::new(client.clone(), zone),
         client,
     });
     let backups = Api::<DynamicObject>::all_with(operator.client.clone(), &backup::resource());
@@ -174,14 +181,22 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     };
     let is_restoring = to_restore.is_some();
     let mut access_refused = None;
+    let mut is_withdrawing = false;
     let existing = match existing {
         Some(cluster)
             if desired != Err(Refusal::NameTakenByDeleted)
                 && cluster::check_owner(&postgres, &cluster).is_ok() =>
         {
-            let (cluster, refused) = operator.identity.apply(&postgres, cluster).await?;
-            access_refused = refused;
-            Some(cluster)
+            let cluster = operator.external.withdraw(cluster).await?;
+            is_withdrawing = operator.identity.gives_passwords_back(&cluster)
+                && !operator.external.is_withdrawn(&cluster).await?;
+            if is_withdrawing {
+                Some(cluster)
+            } else {
+                let (cluster, refused) = operator.identity.apply(&postgres, cluster).await?;
+                access_refused = refused;
+                Some(cluster)
+            }
         }
         existing => existing,
     };
@@ -234,9 +249,11 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
                 .identity
                 .report(&postgres, cluster, &observed, access_refused);
             let (backups, access) = try_join(backups, access).await?;
+            let reach = operator.external.open(&postgres, cluster, &access).await?;
             Some(Observed {
                 backups,
                 access,
+                reach,
                 ..observed
             })
         }
@@ -285,7 +302,9 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     if access == Access::Unavailable || is_restoring {
         next = next.min(STORAGE_RETRY);
     }
-    if observed.is_some_and(|observed| observed.access == Granted::Waiting) {
+    let is_waiting =
+        |observed: Observed| observed.access == Granted::Waiting || observed.reach.is_pending();
+    if is_withdrawing || observed.is_some_and(is_waiting) {
         next = next.min(RETRY);
     }
     Ok(Action::requeue(next))

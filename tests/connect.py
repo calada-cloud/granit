@@ -1,16 +1,22 @@
 # connect.py <role> <token> <sql> : what a client that sends this token gets
+import os
 import socket
 import ssl
 import struct
 import sys
 
 role, token, sql = sys.argv[1:]
-raw = socket.create_connection(("boutique-db-rw.boutique.svc", 5432), 10)
+host, authority = os.environ.get("HOST", "boutique-db-rw.boutique.svc"), os.environ.get("AUTHORITY")
+raw = socket.create_connection((host, 5432), 10)
 raw.sendall(struct.pack("!ii", 8, 80877103))
 assert raw.recv(1) == b"S"
-context = ssl.create_default_context()
-context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
-server = context.wrap_socket(raw).makefile("rwb")
+context = ssl.create_default_context(cafile=authority)
+if not authority:
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+try:
+    server = context.wrap_socket(raw, server_hostname=host).makefile("rwb")
+except ssl.SSLCertVerificationError as error:
+    sys.exit(print(error.verify_message))
 
 
 def send(kind, body):

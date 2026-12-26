@@ -142,7 +142,7 @@ pub fn settings(
     }))
 }
 
-fn is_closed_to_passwords(cluster: &DynamicObject) -> bool {
+pub fn is_closed_to_passwords(cluster: &DynamicObject) -> bool {
     let rules = cluster.data["spec"]["postgresql"]["pg_hba"].as_array();
     rules.is_some_and(|rules| rules.iter().any(|rule| rule == NO_PASSWORDS))
 }
@@ -279,6 +279,10 @@ impl Identity {
         {
             spec.extend(settings);
         }
+    }
+
+    pub fn gives_passwords_back(&self, cluster: &DynamicObject) -> bool {
+        self.realm.is_none() && is_closed_to_passwords(cluster)
     }
 
     pub async fn apply(

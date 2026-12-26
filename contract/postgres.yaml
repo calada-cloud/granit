@@ -236,6 +236,15 @@ spec:
                     port:
                       type: integer
                       format: int32
+                externalEndpoint:
+                  type: object
+                  description: Where to reach the service from outside the platform. Absent when it cannot be reached from there. Never holds a secret.
+                  properties:
+                    host:
+                      type: string
+                    port:
+                      type: integer
+                      format: int32
                 usage:
                   type: object
                   description: What the service really uses, as last measured.

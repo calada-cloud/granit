@@ -8,6 +8,7 @@ pub mod contract;
 pub mod controller;
 pub mod deletion;
 pub mod exporter;
+pub mod external;
 pub mod identity;
 pub mod realm;
 pub mod restore;

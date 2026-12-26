@@ -10,8 +10,11 @@ use crate::{
     backup::State,
     cluster::{Observed, Refusal},
     contract::{Endpoint, Postgres, PostgresStatus},
+    external::Reach,
     identity::Granted,
 };
+
+const PORT: i32 = 5432;
 
 /// The status of `postgres`, once granit has acted or refused to.
 ///
@@ -63,6 +66,9 @@ pub fn build(
         let in_force = observed.access == Granted::InForce;
         set("AccessGranted", in_force, reason, message);
     }
+    if let Some((reason, message)) = observed.and_then(|observed| reachable(&observed.reach)) {
+        set("Reachable", reason == "Open", reason, message);
+    }
 
     if observed.is_some_and(|observed| observed.outdated) {
         let seen = previous(postgres, "Ready").and_then(|ready| ready.observed_generation);
@@ -80,13 +86,37 @@ pub fn build(
                 postgres.name_any(),
                 postgres.namespace().unwrap_or_default()
             ),
-            port: 5432,
+            port: PORT,
+        }),
+        external_endpoint: observed.and_then(|observed| match &observed.reach {
+            Reach::Open(host) => Some(Endpoint {
+                host: host.clone(),
+                port: PORT,
+            }),
+            _ => None,
         }),
         version: running.then(|| running_version(postgres, refusal)),
         ready_replicas: observed.map(|observed| observed.ready_instances.unwrap_or(0)),
         last_backup_at: last_backup_at(postgres, observed),
         usage: None,
     }
+}
+
+fn reachable(reach: &Reach) -> Option<(&'static str, String)> {
+    Some(match reach {
+        Reach::Disabled => return None,
+        Reach::AccessNotInForce => (
+            "AccessNotInForce",
+            "the database opens from outside the platform once its access list is in force".into(),
+        ),
+        Reach::CertificatePending(message) => ("CertificatePending", message.clone()),
+        Reach::Refused(message) => ("Refused", message.clone()),
+        Reach::AddressPending => (
+            "AddressPending",
+            "waiting for the address of the database".into(),
+        ),
+        Reach::Open(host) => ("Open", format!("the database answers at {host}")),
+    })
 }
 
 fn backed_up(state: &State) -> (&'static str, String) {

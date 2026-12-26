@@ -42,7 +42,7 @@ k3d cluster create granit --image rancher/k3s:v1.36.8-k3s1
 ./tests/e2e.sh
 ```
 
-The script installs CloudNativePG and granit, creates the `boutique-db` database in the `boutique` namespace and runs a query against it.
+The script installs CloudNativePG, its Barman Cloud plugin and granit, creates the `boutique-db` database in the `boutique` namespace and runs a query against it.
 
 While a database has nobody in `spec.access`, it opens with the password of the `<name>-app` secret:
 
@@ -60,7 +60,12 @@ k3d cluster delete granit
 
 The image is `ghcr.io/calada-cloud/granit`, for `linux/amd64` and `linux/arm64`. Every commit of `main` has a tag with its full SHA, every release `v1.2.3` has the tag `1.2.3`. A tag never moves.
 
-[CloudNativePG](https://cloudnative-pg.io) 1.31 has to be installed first. Then, with `ref` set to a commit SHA of `main`:
+These have to be installed first:
+
+- [CloudNativePG](https://cloudnative-pg.io) 1.31.
+- For backups, [cert-manager](https://cert-manager.io) 1.22, then the [Barman Cloud plugin](https://cloudnative-pg.io/plugin-barman-cloud/) 0.16, in the namespace of CloudNativePG.
+
+Then, with `ref` set to a commit SHA of `main`:
 
 ```sh
 ref=<commit SHA>
@@ -70,6 +75,25 @@ curl -sSfL "$source/deploy/granit.yaml" | sed "s|granit:dev|ghcr.io/calada-cloud
 ```
 
 For a release, use `v1.2.3` in the two URLs and `1.2.3` as the image tag.
+
+### Upgrading from a granit without the plugin
+
+Up to `b0bd179`, granit let CloudNativePG write the backups itself. CloudNativePG 1.32 cannot do that any more, so the order matters:
+
+1. Stay on CloudNativePG 1.31, and install cert-manager and the plugin.
+2. Upgrade granit. **Every database that is backed up restarts once**, to get the container of the plugin.
+3. Check that no cluster is left on the old setting. Clusters of deleted databases can be: they move when they are recovered.
+
+   ```sh
+   kubectl get clusters.postgresql.cnpg.io -A -l app.kubernetes.io/managed-by=granit \
+     -o jsonpath='{range .items[?(@.spec.backup.barmanObjectStore)]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}'
+   ```
+
+4. Upgrade CloudNativePG once 1.32 is released.
+
+If granit is upgraded before the plugin is installed, the databases keep the old setting and their backups go on, but their schedule is not updated. `BackedUp` is `False` with the reason `PluginNotInstalled`, and granit moves them in the minutes after the plugin is there.
+
+The backups made before the upgrade stay in the same folder. They can be restored, and expire with the others.
 
 ## Status conditions
 
@@ -182,11 +206,13 @@ kubectl -n granit rollout restart deploy/granit
 | `BACKUP_STS_ENDPOINT` | `BACKUP_ENDPOINT` |
 | `BACKUP_SESSION_SECONDS` | `43200`, 12 hours. On AWS, the role must allow it. |
 
-**Who can read what.** The credentials of the bucket stay in the `granit` namespace. Each project gets temporary credentials in the `granit-backup` secret, which only open the folder `<bucket>/<namespace>/`. granit renews them halfway through their life, and changes an annotation of each cluster so that PostgreSQL reads the new ones. A project can see the names of the objects of other projects, never their content: Barman has to check that the bucket exists, and S3 gives both with the same right.
+**Who can read what.** The credentials of the bucket stay in the `granit` namespace. Each project gets temporary credentials in the `granit-backup` secret, which only open the folder `<bucket>/<namespace>/`. granit renews them halfway through their life, and the plugin reads the new ones at its next operation. A project can see the names of the objects of other projects, never their content: Barman has to check that the bucket exists, and S3 gives both with the same right.
 
 If granit stays stopped for more than 6 hours, the credentials can expire. Backups then fail until it runs again.
 
-**Retention.** Backups older than `retentionDays` are erased after the next backup that succeeds. When backups are turned off, nothing is erased any more: the existing backups stay in the bucket until backups are turned on again, or until somebody removes them.
+**How they are made.** For each database, granit writes an `ObjectStore` with the same name, which the plugin reads. The plugin adds a container to each copy of the database. It requests 10m of CPU and 128Mi of memory on top of what the database reserves, and has no limit.
+
+**Retention.** The plugin erases the backups older than `retentionDays` every 30 minutes. When backups are turned off, nothing is erased any more: the existing backups stay in the bucket until backups are turned on again, or until somebody removes them.
 
 ## Restoring
 
@@ -205,6 +231,7 @@ When nothing can be restored, no database is created and `Accepted` says why:
 | `NoBackupToRestore` | No backup succeeded, or none early enough. granit looks again every minute. |
 | `RestoreVersionMismatch` | The original runs another PostgreSQL version. |
 | `RestoreStorageUnavailable` | The backup storage is not configured, or cannot be opened. |
+| `RestorePluginMissing` | The Barman Cloud plugin is not installed. |
 | `RestoreWouldOverwrite` | Another database left its data under the name of the copy. |
 
 ## Usage
@@ -213,7 +240,7 @@ When nothing can be restored, no database is created and `Accepted` says why:
 
 | Field | Where it comes from |
 |---|---|
-| `cpu`, `memory` | The metrics API of Kubernetes (`metrics.k8s.io`), served by metrics-server. |
+| `cpu`, `memory` | The metrics API of Kubernetes (`metrics.k8s.io`), served by metrics-server. The container of the backups is not counted. |
 | `storage` | The CloudNativePG exporter of each copy, on port 9187: the size of the databases plus the write-ahead log. Logs and temporary files are not counted. |
 | `measuredAt` | The time of the oldest measure in the total. |
 
@@ -252,6 +279,8 @@ cargo test
 ```
 
 `./tests/api.sh` runs granit against the Kubernetes API without starting a database. It needs kubectl, Python 3 and a throwaway cluster that has the CloudNativePG CRDs but neither its operator nor granit running.
+
+`./tests/upgrade.sh` starts from the last granit without the plugin, and goes up to a build of CloudNativePG 1.32. It needs an empty k3d cluster named `granit-upgrade`.
 
 ### Updating the contract
 

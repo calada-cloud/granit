@@ -17,6 +17,8 @@ use crate::{
     storage::{ACCESS_KEY_ID, Location, REGION, SECRET, SECRET_ACCESS_KEY, SESSION_TOKEN, Storage},
 };
 
+pub const PLUGIN: &str = "barman-cloud.cloudnative-pg.io";
+
 pub const ARCHIVE: &str = "calada.cloud/backup-archive";
 pub const CREDENTIALS: &str = "calada.cloud/backup-credentials";
 
@@ -24,6 +26,7 @@ pub const CREDENTIALS: &str = "calada.cloud/backup-credentials";
 pub enum State {
     #[default]
     NotConfigured,
+    PluginMissing,
     StorageUnavailable,
     Refused(String),
     Waiting,
@@ -35,8 +38,9 @@ pub enum State {
 pub enum Access {
     Disabled,
     NotConfigured,
+    PluginMissing,
     Unavailable,
-    Open(i64),
+    Open,
 }
 
 impl Access {
@@ -63,28 +67,45 @@ fn schedule_resource() -> ApiResource {
     ))
 }
 
+pub fn store_resource() -> ApiResource {
+    ApiResource::from_gvk(&GroupVersionKind::gvk(
+        "barmancloud.cnpg.io",
+        "v1",
+        "ObjectStore",
+    ))
+}
+
 pub fn cluster_of(backup: &DynamicObject) -> Option<&str> {
     backup.data.pointer("/spec/cluster/name")?.as_str()
 }
 
-pub fn is_archived(cluster: &DynamicObject) -> bool {
+/// Before 1.32, CloudNativePG could write the backups itself.
+fn is_archived_by_engine(cluster: &DynamicObject) -> bool {
     cluster
         .data
         .pointer("/spec/backup/barmanObjectStore")
         .is_some()
 }
 
+fn is_archived_by_plugin(spec: &Value) -> bool {
+    let plugins = spec["plugins"].as_array();
+    plugins.is_some_and(|plugins| plugins.iter().any(|plugin| plugin["name"] == PLUGIN))
+}
+
+pub fn is_archived(cluster: &DynamicObject) -> bool {
+    is_archived_by_engine(cluster) || is_archived_by_plugin(&cluster.data["spec"])
+}
+
+pub fn needs_store(spec: &Value) -> bool {
+    let sources = spec["externalClusters"].as_array();
+    let is_read = |source: &Value| source["plugin"]["name"] == PLUGIN;
+    is_archived_by_plugin(spec) || sources.is_some_and(|sources| sources.iter().any(is_read))
+}
+
 pub fn archive_of(postgres: &Postgres, existing: Option<&DynamicObject>, now: Timestamp) -> String {
     existing
         .and_then(|cluster| cluster.annotations().get(ARCHIVE).cloned())
         .unwrap_or_else(|| format!("{}-{}", postgres.name_any(), now.as_second()))
-}
-
-pub fn credentials(access: Access, existing: Option<&DynamicObject>) -> Option<String> {
-    match access {
-        Access::Open(issued_at) => Some(issued_at.to_string()),
-        _ => existing?.annotations().get(CREDENTIALS).cloned(),
-    }
 }
 
 pub fn needs_storage(cluster: &DynamicObject) -> bool {
@@ -95,7 +116,10 @@ pub fn needs_storage(cluster: &DynamicObject) -> bool {
 
 pub fn is_restoring(cluster: &DynamicObject, archive: &str) -> bool {
     let sources = cluster.data["spec"]["externalClusters"].as_array();
-    let reads_it = |source: &Value| source["barmanObjectStore"]["serverName"] == archive;
+    let reads_it = |source: &Value| {
+        source["plugin"]["parameters"]["serverName"] == archive
+            || source["barmanObjectStore"]["serverName"] == archive
+    };
     sources.is_some_and(|sources| sources.iter().any(reads_it))
         && !Observed::read(cluster).is_ready()
 }
@@ -105,49 +129,75 @@ pub fn left_by(cluster: &DynamicObject, backups: &[DynamicObject]) -> Option<Str
     has_backups.then(|| cluster.annotations().get(ARCHIVE).cloned())?
 }
 
-pub fn store(location: &Location, namespace: &str, archive: &str) -> Value {
+pub fn store(postgres: &Postgres, cluster: &DynamicObject, location: &Location) -> Value {
     let key = |key: &str| json!({ "name": SECRET, "key": key });
     json!({
-        "destinationPath": location.project(namespace),
-        "endpointURL": location.endpoint,
-        "serverName": archive,
-        "s3Credentials": {
-            "accessKeyId": key(ACCESS_KEY_ID),
-            "secretAccessKey": key(SECRET_ACCESS_KEY),
-            "sessionToken": key(SESSION_TOKEN),
-            "region": key(REGION),
+        "apiVersion": "barmancloud.cnpg.io/v1",
+        "kind": "ObjectStore",
+        "metadata": owned_by(postgres, cluster),
+        "spec": {
+            "retentionPolicy": format!("{}d", postgres.spec.backup.retention_days),
+            "configuration": {
+                "destinationPath": location.project(&postgres.namespace().unwrap_or_default()),
+                "endpointURL": location.endpoint,
+                "s3Credentials": {
+                    "accessKeyId": key(ACCESS_KEY_ID),
+                    "secretAccessKey": key(SECRET_ACCESS_KEY),
+                    "sessionToken": key(SESSION_TOKEN),
+                    "region": key(REGION),
+                },
+                "wal": { "compression": "gzip" },
+                "data": { "compression": "gzip" },
+            },
+            "instanceSidecarConfiguration": {
+                "resources": { "requests": { "cpu": "10m", "memory": "128Mi" } },
+            },
         },
-        "wal": { "compression": "gzip" },
-        "data": { "compression": "gzip" },
     })
 }
 
-pub fn attach(cluster: &mut Value, postgres: &Postgres, location: &Location, archive: &str) {
-    let namespace = postgres.namespace().unwrap_or_default();
-    cluster["spec"]["backup"] = json!({
-        "retentionPolicy": format!("{}d", postgres.spec.backup.retention_days),
-        "barmanObjectStore": store(location, &namespace, archive),
-    });
+pub fn parameters(store: &str, archive: &str) -> Value {
+    json!({ "barmanObjectName": store, "serverName": archive })
+}
+
+pub fn attach(cluster: &mut Value, postgres: &Postgres, archive: &str) {
+    cluster["spec"]["plugins"] = json!([{
+        "name": PLUGIN,
+        "isWALArchiver": true,
+        "parameters": parameters(&postgres.name_any(), archive),
+    }]);
+}
+
+fn keep(desired: &mut Value, existing: &DynamicObject) {
+    desired["spec"]["backup"] = existing.data["spec"]["backup"].clone();
+    if let Some(issued_at) = existing.annotations().get(CREDENTIALS) {
+        desired["metadata"]["annotations"][CREDENTIALS] = json!(issued_at);
+    }
+}
+
+fn owned_by(postgres: &Postgres, cluster: &DynamicObject) -> Value {
+    json!({
+        "name": postgres.name_any(),
+        "namespace": postgres.namespace(),
+        "labels": { MANAGED_BY: MANAGER },
+        "ownerReferences": [{
+            "apiVersion": "postgresql.cnpg.io/v1",
+            "kind": "Cluster",
+            "name": cluster.name_any(),
+            "uid": cluster.uid(),
+        }],
+    })
 }
 
 pub fn schedule(postgres: &Postgres, cluster: &DynamicObject, access: Access) -> Value {
     json!({
         "apiVersion": "postgresql.cnpg.io/v1",
         "kind": "ScheduledBackup",
-        "metadata": {
-            "name": postgres.name_any(),
-            "namespace": postgres.namespace(),
-            "labels": { MANAGED_BY: MANAGER },
-            "ownerReferences": [{
-                "apiVersion": "postgresql.cnpg.io/v1",
-                "kind": "Cluster",
-                "name": cluster.name_any(),
-                "uid": cluster.uid(),
-            }],
-        },
+        "metadata": owned_by(postgres, cluster),
         "spec": {
             "cluster": { "name": cluster.name_any() },
-            "method": "barmanObjectStore",
+            "method": "plugin",
+            "pluginConfiguration": { "name": PLUGIN },
             "schedule": format!("0 {}", postgres.spec.backup.schedule),
             "immediate": true,
             "suspend": access.is_off(),
@@ -159,6 +209,7 @@ pub fn schedule(postgres: &Postgres, cluster: &DynamicObject, access: Access) ->
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct BackupStatus {
+    method: String,
     phase: String,
     error: Option<String>,
     stopped_at: Option<Time>,
@@ -171,7 +222,8 @@ struct BackupStatus {
 pub struct Success {
     pub id: String,
     pub archive: String,
-    pub folder: String,
+    /// Only told by the backups that CloudNativePG wrote itself.
+    pub folder: Option<String>,
     pub ended_at: Timestamp,
 }
 
@@ -182,10 +234,15 @@ pub fn successes<'a>(
     of(cluster, backups).filter_map(|backup| {
         let status = read(backup);
         (status.phase == "completed").then_some(())?;
+        let (archive, folder) = if status.method == "plugin" {
+            (cluster.annotations().get(ARCHIVE)?.clone(), None)
+        } else {
+            (status.server_name, Some(status.destination_path))
+        };
         Some(Success {
             id: status.backup_id,
-            archive: status.server_name,
-            folder: status.destination_path,
+            archive,
+            folder,
             ended_at: status.stopped_at?.0,
         })
     })
@@ -199,6 +256,13 @@ fn of<'a>(
         cluster_of(backup) == cluster.metadata.name.as_deref()
             && backup.creation_timestamp() >= cluster.creation_timestamp()
     })
+}
+
+/// The end of the oldest backup that the storage still has.
+pub fn oldest(store: &DynamicObject, archive: &str) -> Option<Timestamp> {
+    let windows = &store.data["status"]["serverRecoveryWindow"];
+    let first = &windows[archive]["firstRecoverabilityPoint"];
+    first.as_str()?.parse().ok()
 }
 
 pub fn report(cluster: &DynamicObject, objects: &[DynamicObject]) -> Report {
@@ -249,18 +313,34 @@ impl Backups {
         Self { client, storage }
     }
 
-    pub async fn open(&self, postgres: &Postgres) -> Access {
+    pub async fn open(&self, postgres: &Postgres) -> kube::Result<Access> {
         if !postgres.spec.backup.enabled {
-            return Access::Disabled;
+            return Ok(Access::Disabled);
         }
         let Some(storage) = &self.storage else {
-            return Access::NotConfigured;
+            return Ok(Access::NotConfigured);
         };
         let namespace = postgres.namespace().unwrap_or_default();
-        match storage.open(&namespace).await {
-            Some(issued_at) => Access::Open(issued_at),
-            None => Access::Unavailable,
+        if !self.has_plugin(&namespace).await? {
+            return Ok(Access::PluginMissing);
         }
+        Ok(match storage.open(&namespace).await {
+            Some(_) => Access::Open,
+            None => Access::Unavailable,
+        })
+    }
+
+    async fn has_plugin(&self, namespace: &str) -> kube::Result<bool> {
+        let any = ListParams::default().limit(1);
+        match self.stores(namespace).list(&any).await {
+            Ok(_) => Ok(true),
+            Err(kube::Error::Api(error)) if error.code == 404 => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn stores(&self, namespace: &str) -> Api<DynamicObject> {
+        Api::namespaced_with(self.client.clone(), namespace, &store_resource())
     }
 
     pub async fn restore(
@@ -273,6 +353,9 @@ impl Backups {
         let Some(storage) = &self.storage else {
             return Ok(Some(Refusal::RestoreStorageUnavailable));
         };
+        if !self.has_plugin(&namespace).await? {
+            return Ok(Some(Refusal::RestorePluginMissing));
+        }
         let chosen = restore::find(&self.client, postgres, source, &storage.location).await?;
         let chosen = match chosen {
             Ok(chosen) => chosen,
@@ -281,7 +364,7 @@ impl Backups {
         if storage.open(&namespace).await.is_none() {
             return Ok(Some(Refusal::RestoreStorageUnavailable));
         }
-        restore::attach(desired, &storage.location, &namespace, &chosen);
+        restore::attach(desired, &postgres.name_any(), &chosen);
         Ok(None)
     }
 
@@ -301,13 +384,37 @@ impl Backups {
             }
             return Ok(());
         }
-        if let Some(storage) = &self.storage
-            && (matches!(access, Access::Open(_)) || archived.is_some())
-        {
-            attach(desired, postgres, &storage.location, &archive);
-            desired["metadata"]["annotations"][CREDENTIALS] = json!(credentials(access, existing));
+        match archived {
+            Some(cluster) if access == Access::PluginMissing && is_archived_by_engine(cluster) => {
+                keep(desired, cluster);
+            }
+            None if access != Access::Open => {}
+            _ => attach(desired, postgres, &archive),
         }
         Ok(())
+    }
+
+    pub async fn apply_store(
+        &self,
+        postgres: &Postgres,
+        cluster: &DynamicObject,
+        spec: &Value,
+    ) -> kube::Result<()> {
+        let Some(storage) = self.storage.as_ref().filter(|_| needs_store(spec)) else {
+            return Ok(());
+        };
+        let applied = self
+            .stores(&postgres.namespace().unwrap_or_default())
+            .patch(
+                &postgres.name_any(),
+                &PatchParams::apply(MANAGER).force(),
+                &Patch::Apply(store(postgres, cluster, &storage.location)),
+            )
+            .await;
+        match applied {
+            Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
+            result => result.map(drop),
+        }
     }
 
     pub async fn schedule(
@@ -316,7 +423,7 @@ impl Backups {
         cluster: &DynamicObject,
         access: Access,
     ) -> kube::Result<Option<String>> {
-        if !matches!(access, Access::Open(_)) {
+        if access != Access::Open {
             return Ok(None);
         }
         match self.apply_schedule(postgres, cluster, access).await {
@@ -338,6 +445,7 @@ impl Backups {
         let report = report(cluster, &backups);
         let state = match (access, refused) {
             (Access::NotConfigured, _) => State::NotConfigured,
+            (Access::PluginMissing, _) => State::PluginMissing,
             (Access::Unavailable, _) => State::StorageUnavailable,
             (_, Some(message)) => State::Refused(message),
             _ => report.state,
@@ -398,7 +506,8 @@ impl Backups {
             Some((project.as_str(), issued_at))
         });
         let renewed: BTreeMap<_, _> = join_all(renewals).await.into_iter().flatten().collect();
-        for cluster in &clusters {
+        // The plugin reads the Secret each time, CloudNativePG only when the cluster changes.
+        for cluster in clusters.iter().filter(|c| is_archived_by_engine(c)) {
             let namespace = cluster.namespace().unwrap_or_default();
             let Some(issued_at) = renewed.get(namespace.as_str()) else {
                 continue;

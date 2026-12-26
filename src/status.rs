@@ -125,6 +125,10 @@ fn backed_up(state: &State) -> (&'static str, String) {
             "NotConfigured",
             "granit has no backup storage: this database is NOT backed up".into(),
         ),
+        State::PluginMissing => (
+            "PluginNotInstalled",
+            "the Barman Cloud plugin of CloudNativePG is not installed: install it to keep backups working".into(),
+        ),
         State::StorageUnavailable => (
             "StorageUnavailable",
             "granit cannot open the backup storage: new backups will fail".into(),

@@ -279,7 +279,7 @@ kubectl -n granit rollout restart deploy/granit
 kubectl -n granit rollout status deploy/granit --timeout 60s
 kubectl -n boutique wait --for delete --timeout 60s service/boutique-db-external
 for _ in {1..60}; do
-  [[ $(kubectl -n boutique get cluster boutique-db -o 'jsonpath={.spec.postgresql.pg_hba}') == "" ]] && break
+  kubectl -n boutique exec client -- env "PGPASSWORD=$password" psql -h "$host" -U app -d app -Atc "$row" >/dev/null 2>&1 && break
   sleep 2
 done
 expect "without an identity provider, the password works again" "found granite" "$row"

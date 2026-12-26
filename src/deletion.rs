@@ -358,7 +358,7 @@ impl Deletions {
                         "resourceVersion": cluster.resource_version(),
                         "annotations": { ERASING: "true", HIBERNATION: "on" },
                     },
-                    "spec": { "backup": null },
+                    "spec": { "backup": null, "plugins": null },
                 });
                 clusters
                     .patch(name, &PatchParams::default(), &Patch::Merge(patch))

@@ -229,7 +229,7 @@ fn no_measure_means_no_usage() {
 }
 
 #[test]
-fn pod_metrics_add_up_their_containers() {
+fn pod_metrics_only_count_postgres() {
     let pod = |containers: serde_json::Value| -> DynamicObject {
         serde_json::from_value(json!({
             "apiVersion": "metrics.k8s.io/v1beta1",
@@ -245,8 +245,8 @@ fn pod_metrics_add_up_their_containers() {
         { "name": "sidecar", "usage": { "cpu": "2m", "memory": "1024" } },
     ])))
     .unwrap();
-    assert_eq!(measured.nanocores, Some(61_437_473));
-    assert_eq!(measured.memory_bytes, Some(46_689 * 1024));
+    assert_eq!(measured.nanocores, Some(59_437_473));
+    assert_eq!(measured.memory_bytes, Some(46_688 * 1024));
     assert_eq!(measured.at, second(100));
 
     let unreadable = json!([{ "name": "postgres", "usage": { "cpu": "?", "memory": "1Ki" } }]);

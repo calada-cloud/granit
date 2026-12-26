@@ -1,5 +1,5 @@
 use granit::{
-    backup::{self, ARCHIVE},
+    backup::{self, ARCHIVE, PLUGIN},
     cluster::{self, MANAGED_BY, MANAGER, Observed, Refusal, VERSION},
     contract::{DeletedService, Postgres},
     deletion::{self, ERASING, HIBERNATION, RECOVERED_FROM, Step},
@@ -183,6 +183,10 @@ fn an_archive_is_in_use_until_the_copy_that_reads_it_is_ready() {
         { "name": "source", "barmanObjectStore": { "serverName": "shop-1" } },
     ] } });
     assert!(backup::is_restoring(&copy, "shop-1"));
+    copy.data = json!({ "spec": { "externalClusters": [
+        { "name": "source", "plugin": { "name": PLUGIN, "parameters": { "serverName": "shop-1" } } },
+    ] } });
+    assert!(backup::is_restoring(&copy, "shop-1"));
     assert!(!backup::is_restoring(&copy, "shop-2"));
     copy.data["status"] =
         json!({ "readyInstances": 1, "conditions": [{ "type": "Ready", "status": "True" }] });
@@ -260,6 +264,8 @@ fn an_archive_is_left_by_a_cluster_that_was_backed_up() {
     let left = Some("boutique-db-1766000000".to_owned());
     assert_eq!(backup::left_by(&cluster, &[backup]), left);
     cluster.data = json!({ "spec": { "backup": { "barmanObjectStore": {} } } });
+    assert_eq!(backup::left_by(&cluster, &[]), left);
+    cluster.data = json!({ "spec": { "plugins": [{ "name": PLUGIN }] } });
     assert_eq!(backup::left_by(&cluster, &[]), left);
 }
 

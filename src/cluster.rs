@@ -49,6 +49,8 @@ pub enum Refusal {
     RestoreVersionMismatch { from: String, to: String },
     #[error("granit cannot open the backup storage, nothing was created")]
     RestoreStorageUnavailable,
+    #[error("the Barman Cloud plugin of CloudNativePG is not installed, nothing was created")]
+    RestorePluginMissing,
     #[error("another database left its data under this name, it was not overwritten")]
     RestoreWouldOverwrite,
     #[error(
@@ -71,6 +73,7 @@ impl Refusal {
             Self::NoBackupToRestore(_) => "NoBackupToRestore",
             Self::RestoreVersionMismatch { .. } => "RestoreVersionMismatch",
             Self::RestoreStorageUnavailable => "RestoreStorageUnavailable",
+            Self::RestorePluginMissing => "RestorePluginMissing",
             Self::RestoreWouldOverwrite => "RestoreWouldOverwrite",
             Self::UpgradeNotSupported { .. } => "UpgradeNotSupported",
             Self::NameTaken | Self::NameTakenByDeleted => "NameTaken",
@@ -86,6 +89,7 @@ impl Refusal {
             | Self::NoBackupToRestore(_)
             | Self::RestoreVersionMismatch { .. }
             | Self::RestoreStorageUnavailable
+            | Self::RestorePluginMissing
             | Self::RestoreWouldOverwrite => true,
             Self::VersionNotSupported(_)
             | Self::UpgradeNotSupported { .. }

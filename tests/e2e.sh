@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # From an empty k3d cluster to a query in a real database.
 # Needs docker, k3d and kubectl, and a k3d cluster named granit, or $K3D_CLUSTER.
+# Set $CNPG_MANIFEST to test another version of CloudNativePG.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cnpg=1.31.0
+barman=0.16.0
 cert_manager=1.22.0
 k3d=${K3D_CLUSTER:-granit}
 KUBECONFIG=$(k3d kubeconfig write "$k3d")
@@ -12,9 +14,17 @@ trap '[[ $? == 0 ]] || { kubectl -n boutique get postgres,cluster,pods -o wide; 
 
 docker build -t granit:dev .
 k3d image import granit:dev --cluster "$k3d"
-kubectl apply --server-side -f "https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v$cnpg/cnpg-$cnpg.yaml"
+kubectl apply --server-side -f "${CNPG_MANIFEST:-https://github.com/cloudnative-pg/cloudnative-pg/releases/download/v$cnpg/cnpg-$cnpg.yaml}"
 kubectl apply --server-side -f "https://github.com/cert-manager/cert-manager/releases/download/v$cert_manager/cert-manager.yaml"
 kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager --timeout 180s
+kubectl -n cert-manager rollout status deploy/cert-manager-webhook --timeout 180s
+# cert-manager can refuse for a few seconds after it is ready.
+tries=0
+until kubectl apply --server-side -f "https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v$barman/manifest.yaml"; do
+  ((++tries < 30))
+  sleep 2
+done
+kubectl -n cnpg-system rollout status deploy/barman-cloud --timeout 180s
 kubectl apply -f contract/
 # It fails at once on a CRD that has no status yet.
 tries=0
@@ -75,7 +85,7 @@ echo "ok   a project reads its own backups and not those of another"
 
 kubectl -n boutique patch postgres boutique-db --type merge -p '{"spec":{"backup":{"schedule":"30 1 * * *","retentionDays":30}}}'
 kubectl -n boutique wait --for 'jsonpath={.spec.schedule}=0 30 1 * * *' --timeout 30s scheduledbackup/boutique-db
-kubectl -n boutique wait --for 'jsonpath={.spec.backup.retentionPolicy}=30d' --timeout 30s cluster/boutique-db
+kubectl -n boutique wait --for 'jsonpath={.spec.retentionPolicy}=30d' --timeout 30s objectstore/boutique-db
 same "a new schedule and retention reach the same cluster" "$uid" "$(cluster)"
 
 kubectl -n boutique patch postgres boutique-db --type merge -p '{"spec":{"resources":{"memory":"768Mi"}}}'
@@ -101,7 +111,7 @@ kubectl create -f - <<'Y'
 apiVersion: postgresql.cnpg.io/v1
 kind: Backup
 metadata: { name: with-the-row, namespace: boutique }
-spec: { cluster: { name: boutique-db } }
+spec: { cluster: { name: boutique-db }, method: plugin, pluginConfiguration: { name: barman-cloud.cloudnative-pg.io } }
 Y
 kubectl -n boutique wait --for 'jsonpath={.status.phase}=completed' --timeout 180s backup/with-the-row
 expect "a second row is written after the backup" "INSERT 0 1" "insert into orders values (2, 'later')"
@@ -134,7 +144,7 @@ kubectl -n boutique wait --for condition=BackedUp --timeout 300s postgres/boutiq
 echo "ok   the copy has its own backups"
 
 left() { # left <name> : what is left of a database, in the cluster and in the bucket
-  kubectl -n boutique get "cluster/$1" "postgres/$1" "deletedservice/postgres-$1" --ignore-not-found -o name
+  kubectl -n boutique get "cluster/$1" "objectstore/$1" "postgres/$1" "deletedservice/postgres-$1" --ignore-not-found -o name
   kubectl -n boutique get pods,pvc,secrets -l "cnpg.io/cluster=$1" -o name
   s3 "print(*{o['Key'].split('/')[1] for o in s3.list_objects_v2(Bucket='backups', Prefix='boutique/').get('Contents', []) if o['Key'].split('/')[1].rpartition('-')[0] == '$1'})" | grep . || true
 }
@@ -156,6 +166,7 @@ kubectl -n boutique wait --for 'jsonpath={.status.usage.measuredAt}' --timeout 1
 echo "ok   the use is reported: $(usage cpu) CPU, $(usage memory) memory, $(usage storage) storage at $(usage measuredAt)"
 
 # Restarting the store forgets every temporary credential: only new ones work.
+forgotten=$(key ACCESS_KEY_ID)
 kubectl -n storage rollout restart deploy/rustfs
 kubectl -n storage rollout status deploy/rustfs --timeout 120s
 # A pod can be ready before its Service leads to it.
@@ -166,11 +177,14 @@ until s3 "s3.create_bucket(Bucket='backups')"; do
 done
 kubectl -n granit rollout restart deploy/granit
 kubectl -n granit rollout status deploy/granit --timeout 120s
+for _ in {1..30}; do [[ $(key ACCESS_KEY_ID) != "$forgotten" ]] && break; sleep 1; done
+# The plugin keeps a Secret in memory for 10 seconds.
+sleep 10
 kubectl create -f - <<'Y'
 apiVersion: postgresql.cnpg.io/v1
 kind: Backup
 metadata: { name: after-renewal, namespace: boutique }
-spec: { cluster: { name: boutique-db } }
+spec: { cluster: { name: boutique-db }, method: plugin, pluginConfiguration: { name: barman-cloud.cloudnative-pg.io } }
 Y
 kubectl -n boutique wait --for 'jsonpath={.status.phase}=completed' --timeout 300s backup/after-renewal
 echo "ok   the running database uses the renewed credentials"
@@ -238,7 +252,6 @@ certify() { # certify <name> <signer, or nothing>
 certify root ""
 certify intermediate root
 cat target/authority/intermediate.pem target/authority/root.pem >target/authority/chain.pem
-kubectl -n cert-manager rollout status deploy/cert-manager-webhook --timeout 180s
 kubectl -n cert-manager create secret tls databases --cert target/authority/chain.pem --key target/authority/intermediate.key
 tries=0
 until kubectl apply -f - <<<'{"apiVersion": "cert-manager.io/v1", "kind": "ClusterIssuer", "metadata": {"name": "databases"}, "spec": {"ca": {"secretName": "databases"}}}'; do

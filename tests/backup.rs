@@ -1,6 +1,6 @@
 use aws_sdk_sts::{error::SdkError, operation::assume_role::AssumeRoleError};
 use granit::{
-    backup::{self, ARCHIVE, Access, CREDENTIALS, Report, State},
+    backup::{self, ARCHIVE, Access, PLUGIN, Report, State},
     cluster::{self, Observed},
     contract::{Postgres, PostgresStatus},
     status,
@@ -148,6 +148,7 @@ fn backups_of_other_databases_do_not_count() {
 fn a_missing_storage_is_said_out_loud() {
     for (state, reason) in [
         (State::NotConfigured, "NotConfigured"),
+        (State::PluginMissing, "PluginNotInstalled"),
         (State::StorageUnavailable, "StorageUnavailable"),
         (State::Refused("bad cron".into()), "ScheduleRefused"),
     ] {
@@ -166,19 +167,23 @@ fn a_missing_storage_is_said_out_loud() {
 #[test]
 fn the_schedule_and_the_retention_reach_the_engine() {
     let mut postgres = example();
-    let nightly = backup::schedule(&postgres, &running_cluster(), Access::Open(1));
+    let nightly = backup::schedule(&postgres, &running_cluster(), Access::Open);
     assert_eq!(nightly["spec"]["schedule"], "0 0 3 * * *");
     assert_eq!(nightly["spec"]["immediate"], true);
+    assert_eq!(nightly["spec"]["method"], "plugin");
+    assert_eq!(nightly["spec"]["pluginConfiguration"]["name"], PLUGIN);
     assert_eq!(nightly["spec"]["suspend"], false);
 
     postgres.spec.backup.schedule = "30 1 * * 0".into();
     postgres.spec.backup.retention_days = 30;
-    let weekly = backup::schedule(&postgres, &running_cluster(), Access::Open(1));
+    let weekly = backup::schedule(&postgres, &running_cluster(), Access::Open);
     assert_eq!(weekly["spec"]["schedule"], "0 30 1 * * 0");
 
     let mut desired = cluster::desired(&postgres, None).unwrap();
-    backup::attach(&mut desired, &postgres, &location(), "boutique-db-1");
-    assert_eq!(desired["spec"]["backup"]["retentionPolicy"], "30d");
+    backup::attach(&mut desired, &postgres, "boutique-db-1");
+    assert!(desired["spec"].get("backup").is_none());
+    let store = backup::store(&postgres, &running_cluster(), &location());
+    assert_eq!(store["spec"]["retentionPolicy"], "30d");
 }
 
 #[test]
@@ -205,8 +210,9 @@ fn location() -> Location {
 
 #[test]
 fn a_project_only_opens_its_own_folder() {
-    let store = backup::store(&location(), "boutique", "boutique-db-1");
-    assert_eq!(store["destinationPath"], "s3://backups/boutique/");
+    let store = backup::store(&example(), &running_cluster(), &location());
+    let configuration = &store["spec"]["configuration"];
+    assert_eq!(configuration["destinationPath"], "s3://backups/boutique/");
 
     let policy = location().policy("boutique");
     for statement in policy["Statement"].as_array().unwrap() {
@@ -219,22 +225,37 @@ fn a_project_only_opens_its_own_folder() {
 }
 
 #[test]
-fn the_cluster_names_the_credentials_and_never_holds_them() {
-    let store = backup::store(&location(), "boutique", "boutique-db-1");
-    for (_, reference) in store["s3Credentials"].as_object().unwrap() {
+fn the_store_names_the_credentials_and_never_holds_them() {
+    let store = backup::store(&example(), &running_cluster(), &location());
+    let credentials = &store["spec"]["configuration"]["s3Credentials"];
+    for (_, reference) in credentials.as_object().unwrap() {
         assert_eq!(reference["name"], "granit-backup");
         assert_eq!(reference.as_object().unwrap().len(), 2);
     }
 }
 
 #[test]
-fn renewed_credentials_change_the_cluster_so_that_the_engine_reads_them() {
-    let mut cluster = running_cluster();
-    let annotations = cluster.metadata.annotations.as_mut().unwrap();
-    annotations.insert(CREDENTIALS.into(), "1".into());
-    let after = |access| backup::credentials(access, Some(&cluster));
-    assert_eq!(after(Access::Open(2)).as_deref(), Some("2"));
-    assert_eq!(after(Access::Unavailable).as_deref(), Some("1"));
+fn the_store_leaves_with_its_cluster() {
+    let store = backup::store(&example(), &running_cluster(), &location());
+    assert_eq!(store["metadata"]["name"], "boutique-db");
+    assert_eq!(store["metadata"]["ownerReferences"][0]["uid"], "c1");
+}
+
+#[test]
+fn the_archive_keeps_its_name_in_the_plugin() {
+    let postgres = example();
+    let mut desired = cluster::desired(&postgres, None).unwrap();
+    assert!(!backup::needs_store(&desired["spec"]));
+    backup::attach(&mut desired, &postgres, "boutique-db-1");
+    assert!(backup::needs_store(&desired["spec"]));
+    assert_eq!(
+        desired["spec"]["plugins"],
+        json!([{
+            "name": PLUGIN,
+            "isWALArchiver": true,
+            "parameters": { "barmanObjectName": "boutique-db", "serverName": "boutique-db-1" },
+        }])
+    );
 }
 
 #[test]
@@ -247,9 +268,11 @@ fn credentials_are_renewed_while_a_backup_is_written_or_read() {
             "status": { "readyInstances": 1, "conditions": conditions },
         }))
     };
-    let archived = json!({ "backup": { "barmanObjectStore": {} } });
+    let by_engine = json!({ "backup": { "barmanObjectStore": {} } });
+    let by_plugin = json!({ "plugins": [{ "name": PLUGIN }] });
     let restored = json!({ "externalClusters": [] });
-    assert!(backup::needs_storage(&cluster(archived, "True")));
+    assert!(backup::needs_storage(&cluster(by_engine, "True")));
+    assert!(backup::needs_storage(&cluster(by_plugin, "True")));
     assert!(backup::needs_storage(&cluster(restored.clone(), "False")));
     assert!(!backup::needs_storage(&cluster(restored, "True")));
     assert!(!backup::needs_storage(&cluster(json!({}), "False")));

@@ -20,6 +20,8 @@ use crate::{
     exporter::Exporter,
 };
 
+/// The other containers of the pod do not count in what the database reserves.
+const POSTGRES: &str = "postgres";
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(2);
 const NANOCORES_PER_MILLICORE: u64 = 1_000_000;
 const BYTES_PER_MEBIBYTE: u64 = 1024 * 1024;
@@ -88,6 +90,7 @@ struct PodMetrics {
 
 #[derive(Deserialize)]
 struct ContainerMetrics {
+    name: String,
     usage: ContainerUsage,
 }
 
@@ -99,7 +102,8 @@ struct ContainerUsage {
 
 pub fn read_compute(pod: DynamicObject) -> Option<Compute> {
     let metrics: PodMetrics = serde_json::from_value(pod.data).ok()?;
-    let containers = || metrics.containers.iter().map(|container| &container.usage);
+    let postgres = |container: &&ContainerMetrics| container.name == POSTGRES;
+    let containers = || metrics.containers.iter().filter(postgres).map(|c| &c.usage);
     Some(Compute {
         copy: pod.metadata.name?,
         nanocores: sum(containers().map(|usage| nanocores(usage.cpu.as_deref()?))),

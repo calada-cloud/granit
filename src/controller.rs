@@ -177,7 +177,7 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
     let access = match &desired {
         Err(refusal) if refusal.is_about_another_database() => Access::Disabled,
         Err(_) if existing.is_none() => Access::Disabled,
-        _ => operator.backups.open(&postgres).await,
+        _ => operator.backups.open(&postgres).await?,
     };
     let is_restoring = to_restore.is_some();
     let mut access_refused = None;
@@ -207,8 +207,14 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
                 .backups
                 .prepare(&postgres, existing.as_ref(), access, &mut desired)
                 .await?;
-            if existing.is_none() {
-                operator.identity.prepare(&postgres, &mut desired);
+            match &existing {
+                Some(cluster) => {
+                    let backups = &operator.backups;
+                    backups
+                        .apply_store(&postgres, cluster, &desired["spec"])
+                        .await?;
+                }
+                None => operator.identity.prepare(&postgres, &mut desired),
             }
             // Forced only on a cluster already known to be ours.
             let mut params = PatchParams::apply(MANAGER);
@@ -218,6 +224,13 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
                 .await
             {
                 Ok(applied) => {
+                    if existing.is_none() {
+                        // Its owner has to exist first. The plugin waits for it.
+                        let backups = &operator.backups;
+                        backups
+                            .apply_store(&postgres, &applied, &desired["spec"])
+                            .await?;
+                    }
                     schedule_refused = operator
                         .backups
                         .schedule(&postgres, &applied, access)
@@ -299,7 +312,7 @@ pub async fn reconcile(postgres: Arc<Postgres>, operator: Arc<Operator>) -> kube
             .await?;
         info!(namespace, name, "status updated");
     }
-    if access == Access::Unavailable || is_restoring {
+    if matches!(access, Access::Unavailable | Access::PluginMissing) || is_restoring {
         next = next.min(STORAGE_RETRY);
     }
     let is_waiting =
